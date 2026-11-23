@@ -221,8 +221,8 @@ class TelegramBridge:
         """The enrolled master's display name (from the face DB), else 'the master'."""
         try:
             import pickle
-            from pathlib import Path as _P
-            db = pickle.load(open(_P(__file__).resolve().parent.parent.parent / "data/faces/face_db.pkl", "rb"))
+            from modules.vision.face_recognition import face_db_path
+            db = pickle.load(open(face_db_path(), "rb"))
             mid = security_config.master_user_id
             v = db.get(mid) if isinstance(db, dict) else None
             if isinstance(v, dict) and v.get("name"):

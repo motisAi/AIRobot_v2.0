@@ -107,6 +107,14 @@ def encode_face_from_frame(frame_bgr: np.ndarray, box, target_face_px: int = 200
     return encs[0] if encs else None
 
 
+def face_db_path(engine: Optional[str] = None) -> Path:
+    """Face database file of a face engine. Fingerprints of different engines
+    are not comparable (dlib 128-d vs ArcFace 512-d), so each keeps its own."""
+    engine = str(engine or getattr(model_config, 'face_engine', 'dlib')).lower()
+    name = "face_db_arcface.pkl" if engine == 'hailo' else "face_db.pkl"
+    return Path(config.PROJECT_ROOT) / "data" / "faces" / name
+
+
 def estimate_distance_m(face_w_px: float, frame_w_px: int, hfov_deg: float = 102.0,
                         face_width_m: float = 0.16) -> float:
     """Rough camera-to-face distance from the face box width (pinhole model).
@@ -162,10 +170,27 @@ class FaceRecognitionModule:
         # No identity below this face width (see _process_frame).
         self.min_recognize_px = int(getattr(model_config, 'face_min_recognize_px', 70))
         self.camera_hfov_deg = float(getattr(hardware_config, 'camera_hfov_deg', 102.0))
-        
+
+        # Face engine: "hailo" = SCRFD finder + ArcFace fingerprints on the NPU
+        # (512-d, cosine; ~10x less CPU than YuNet + dlib and far better at
+        # telling people apart), "dlib" = YuNet + dlib on the CPU. If the NPU
+        # cannot be opened she falls back to dlib (and its own database).
+        self.engine = str(getattr(model_config, 'face_engine', 'dlib')).lower()
+        self._scrfd = self._arcface = None
+        self._npu_error_at = 0.0
+        if self.engine == 'hailo' and not self._init_hailo_engine():
+            self.engine = 'dlib'
+        if self.engine == 'hailo':
+            # Cosine distance = 1 - similarity. Same person measured >= 0.83
+            # similar, Moti vs Orr <= 0.24 (stored photos, 2026-11-23).
+            self.distance_metric = 'cosine'
+            self.threshold = float(getattr(model_config, 'face_arcface_threshold', 0.60))
+            self.confident_distance = float(getattr(model_config, 'face_arcface_confident', 0.45))
+            self.match_margin = 0.10
+
         # Face database
         self.known_faces: Dict[str, Face] = {}
-        self.database_path = Path(config.PROJECT_ROOT) / "data" / "faces" / "face_db.pkl"
+        self.database_path = face_db_path(self.engine)
         self.images_path = Path(config.PROJECT_ROOT) / "data" / "faces" / "images"
         self.images_path.mkdir(parents=True, exist_ok=True)
         
@@ -208,6 +233,35 @@ class FaceRecognitionModule:
         # Liveness (anti-photo) monitor — created in start(); None = unavailable.
         self.liveness = None
         self.last_learn_reason = ''   # '' | 'not_live' | 'no_samples' | 'no_embeddings'
+
+    def _init_hailo_engine(self) -> bool:
+        """Load SCRFD + ArcFace onto the shared NPU. False -> use dlib."""
+        try:
+            from parts_used.hailo_npu import get_npu
+            from modules.vision.hailo_faces import ArcFaceEmbedder, ScrfdDetector
+            models = Path(config.PROJECT_ROOT) / "data" / "models" / "hailo"
+            npu = get_npu()
+            self._scrfd = ScrfdDetector(
+                npu, models / f"{getattr(model_config, 'face_hailo_detector', 'scrfd_10g')}.hef",
+                min_score=float(getattr(model_config, 'face_hailo_min_score', 0.5)),
+                tiles=bool(getattr(model_config, 'face_hailo_tiles', True)))
+            self._arcface = ArcFaceEmbedder(
+                npu, models / f"{getattr(model_config, 'face_hailo_embedder', 'arcface_r50')}.hef")
+            self._npu = npu
+            self.logger.info("Face engine: Hailo NPU (%s + %s)", self._scrfd.model.name,
+                             self._arcface.model.name)
+            return True
+        except Exception as exc:
+            self.logger.error("Hailo face engine unavailable (%s) — using YuNet + dlib on the CPU", exc)
+            self._scrfd = self._arcface = None
+            return False
+
+    def _npu_error(self, exc):
+        """Log NPU errors at most every 30 s (one bad frame must not flood the log)."""
+        now = time.time()
+        if now - self._npu_error_at > 30:
+            self._npu_error_at = now
+            self.logger.warning("NPU face step failed: %s", exc)
 
 
     def start(self):
@@ -336,6 +390,11 @@ class FaceRecognitionModule:
         self.processing = True
 
         try:
+            # While the offline brain loads or answers it holds the NPU for
+            # seconds; skip frames instead of queueing behind it (the last
+            # faces stay as they were, she is busy talking anyway).
+            if self.engine == 'hailo' and self._npu.busy:
+                return
             # Brighten dark frames for DETECTION only (adaptive gamma; well-lit
             # frames pass through unchanged). Encoding uses the untouched frame
             # so runtime embeddings match enrolment: tools/reenroll.py encodes
@@ -376,7 +435,8 @@ class FaceRecognitionModule:
                 if too_small:
                     person_id, similarity = 'unknown', 0.0
                 else:
-                    person_id, similarity = self._recognize_face(face_region, frame, face_area)
+                    person_id, similarity = self._recognize_face(
+                        face_region, frame, face_area, face_data.get('landmarks'))
                 # True = blinked recently, False = watched 12 s without a blink
                 # (photo), None = undecided / monitor off. Consumers gate on it.
                 live = self.liveness.is_live(face_area) if self.liveness is not None else None
@@ -434,9 +494,15 @@ class FaceRecognitionModule:
                 # Handle learning mode — store (full frame, face box) so we can
                 # encode exactly like recognition does (a bare crop makes dlib's
                 # compute_face_descriptor raise 'incompatible function arguments').
+                # (NPU engine: the fingerprint itself, it is cheap to make now.)
                 if self.learning_mode and person_id == 'unknown' and not too_small:
-                    src, box, _ = self._sharp_source(frame, face_area)
-                    self.learning_samples.append((src.copy(), box))
+                    if self.engine == 'hailo':
+                        emb = self._embed_hailo(frame, face_area, face_data.get('landmarks'))
+                        if emb is not None:
+                            self.learning_samples.append(emb)
+                    else:
+                        src, box, _ = self._sharp_source(frame, face_area)
+                        self.learning_samples.append((src.copy(), box))
             
             # Update results
             self.face_locations = [f['location'] for f in recognized_faces]
@@ -462,6 +528,9 @@ class FaceRecognitionModule:
         faces = []
         
         try:
+            if self.engine == 'hailo':
+                return self._detect_hailo(frame)
+
             if self.backend == 'yunet':
                 return self._detect_yunet(frame)
 
@@ -527,6 +596,41 @@ class FaceRecognitionModule:
         
         return faces
     
+    def _detect_hailo(self, frame: np.ndarray) -> List[Dict]:
+        """SCRFD on the NPU: faces with boxes AND the 5 landmarks ArcFace aligns on."""
+        faces = []
+        try:
+            dets = self._scrfd.detect(frame)
+        except Exception as exc:
+            self._npu_error(exc)
+            return faces
+        h, w = frame.shape[:2]
+        for d in dets:
+            x, y, bw, bh = d['box']
+            x, y = max(0, x), max(0, y)
+            bw, bh = min(bw, w - x), min(bh, h - y)
+            if bw <= 0 or bh <= 0:
+                continue
+            faces.append({
+                'face': frame[y:y + bh, x:x + bw],
+                'area': (x, y, bw, bh),
+                'confidence': round(d['score'], 3),
+                'landmarks': d['landmarks'],
+            })
+        return faces
+
+    def _embed_hailo(self, full_frame: np.ndarray, face_area, landmarks) -> Optional[np.ndarray]:
+        """ArcFace fingerprint of one face, aligned on its landmarks and cut
+        from the sharp copy of the frame (landmarks scaled to it)."""
+        if landmarks is None or full_frame is None:
+            return None
+        src, _, s = self._sharp_source(full_frame, face_area)
+        try:
+            return self._arcface.embed(src, np.asarray(landmarks, np.float32) * s)
+        except Exception as exc:
+            self._npu_error(exc)
+            return None
+
     _YUNET_MODEL = Path(__file__).resolve().parent.parent.parent / "data" / "models" / "face_detection_yunet_2023mar.onnx"
 
     def _detect_yunet(self, frame: np.ndarray) -> List[Dict]:
@@ -569,21 +673,23 @@ class FaceRecognitionModule:
 
     def _recognize_face(self, face_image: np.ndarray,
                         full_frame: np.ndarray = None,
-                        face_area: tuple = None) -> Tuple[str, float]:
+                        face_area: tuple = None,
+                        landmarks: np.ndarray = None) -> Tuple[str, float]:
         """
         Recognize a face against known faces
-        
+
         Args:
             face_image: Face region image
             full_frame: Original full camera frame
             face_area: (x, y, w, h) face location in full_frame
-            
+            landmarks: 5 face landmarks in full_frame (NPU engine)
+
         Returns:
             Tuple of (person_id, similarity_score)
         """
         if not self.known_faces:
             return ('unknown', 0.0)
-        
+
         try:
             # ONE encoding pipeline shared with enrolment and tools/reenroll.py
             # (encode_face_from_frame): padded crop, upscaled when the face is
@@ -591,7 +697,11 @@ class FaceRecognitionModule:
             # enrolment path keeps runtime distances near the enrolled
             # self-distance (~0.2) instead of drifting toward the threshold.
             embedding = None
-            if FACE_RECOGNITION_AVAILABLE:
+            if self.engine == 'hailo':
+                embedding = self._embed_hailo(full_frame, face_area, landmarks)
+                if embedding is None:
+                    return ('unknown', 0.0)
+            elif FACE_RECOGNITION_AVAILABLE:
                 if full_frame is not None and face_area is not None:
                     src, box, _ = self._sharp_source(full_frame, face_area)
                     embedding = encode_face_from_frame(src, box, self.target_face_px)
@@ -711,6 +821,9 @@ class FaceRecognitionModule:
 
         for sample in self.learning_samples:
             try:
+                if isinstance(sample, np.ndarray):   # NPU engine: already a fingerprint
+                    embeddings.append(sample)
+                    continue
                 if not FACE_RECOGNITION_AVAILABLE:
                     break
                 frame_img, box = sample
@@ -1029,6 +1142,7 @@ class FaceRecognitionModule:
         """
         return {
             'running': self.running,
+            'engine': self.engine,
             'processing': self.processing,
             'known_faces_count': len(self.known_faces),
             'currently_detected': len(self.face_locations),

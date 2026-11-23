@@ -16,6 +16,11 @@ pipeline the service recognises with (encode_face_from_frame: padded crop,
 small-face upscaling for the 120° lens, dlib detect/align/encode). That parity
 is what keeps runtime match distances low. Keeps all other faces; replaces only
 the given id. Ends by SPEAKING whether recognition is strong.
+
+With model.face_engine "hailo" (or --engine hailo) it enrols for the NPU engine
+instead: SCRFD finds the face + landmarks, ArcFace fingerprints it from the
+camera's sharp copy (exactly the service's steps), saved to face_db_arcface.pkl.
+Distances are then cosine distances (1 - similarity).
 """
 import sys
 import time
@@ -31,7 +36,8 @@ import face_recognition as fr
 
 ROOT = Path(__file__).resolve().parent.parent  # repo root (tool lives in tools/)
 sys.path.insert(0, str(ROOT))
-from modules.vision.face_recognition import encode_face_from_frame  # noqa: E402
+from config.settings import model_config  # noqa: E402
+from modules.vision.face_recognition import encode_face_from_frame, face_db_path  # noqa: E402
 
 NAME = "Moti"
 MASTER_ID = "master_001"
@@ -40,7 +46,6 @@ MIN_OK = 5
 MAX_SECONDS = 50
 THRESH = 0.60
 TARGET_FACE_PX = 200
-DB_PATH = ROOT / "data" / "faces" / "face_db.pkl"
 IMAGES_DIR = ROOT / "data" / "faces" / "images"
 # I2S speaker (voicehat) first, then pulse/default, then HDMI.
 AUDIO_DEVS = ["plughw:CARD=sndrpigooglevoi", "pulse", "default", "sysdefault:CARD=vc4hdmi0"]
@@ -93,13 +98,17 @@ class FrameSource:
         return self.cm is not None or self.cap is not None
 
     def read(self):
+        return self.read_pair()[0]
+
+    def read_pair(self):
+        """(frame, the camera's sharp copy or None)."""
         if self.cm is not None:
             f = self.cm.get_latest_frame()
-            return None if f is None else f.image
+            return (None, None) if f is None else (f.image, getattr(f, "hires", None))
         if self.cap is not None:
             ok, frame = self.cap.read()
-            return frame if ok else None
-        return None
+            return (frame if ok else None), None
+        return None, None
 
     def close(self):
         try:
@@ -146,11 +155,44 @@ def biggest_face_box(frame_bgr):
     return (int(left * s), int(top * s), int((right - left) * s), int((bot - top) * s))
 
 
-def biggest_encoding(frame_bgr):
+def biggest_encoding(frame_bgr, hires=None):
     box = biggest_face_box(frame_bgr)
     if box is None:
         return None, None
     return encode_face_from_frame(frame_bgr, box, TARGET_FACE_PX), box
+
+
+class HailoEncoder:
+    """NPU engine: SCRFD face + landmarks on the frame, ArcFace fingerprint cut
+    from the sharp copy — the same steps the service runs."""
+
+    def __init__(self):
+        from parts_used.hailo_npu import get_npu
+        from modules.vision.hailo_faces import ArcFaceEmbedder, ScrfdDetector
+        models = ROOT / "data" / "models" / "hailo"
+        npu = get_npu()
+        self.det = ScrfdDetector(npu, models / f"{model_config.face_hailo_detector}.hef",
+                                 min_score=model_config.face_hailo_min_score,
+                                 tiles=model_config.face_hailo_tiles)
+        self.emb = ArcFaceEmbedder(npu, models / f"{model_config.face_hailo_embedder}.hef")
+
+    def __call__(self, frame_bgr, hires=None):
+        faces = self.det.detect(frame_bgr)
+        if not faces:
+            return None, None
+        face = max(faces, key=lambda f: f['box'][2])
+        src, s = frame_bgr, 1.0
+        if hires is not None:
+            src, s = hires, hires.shape[1] / float(frame_bgr.shape[1])
+        return self.emb.embed(src, face['landmarks'] * s), face['box']
+
+
+def euclidean(a, b):
+    return float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
+
+
+def cosine(a, b):
+    return float(1.0 - np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
 
 
 def main():
@@ -159,10 +201,18 @@ def main():
     ap.add_argument("--name", default=NAME)
     ap.add_argument("--id", dest="pid", default=MASTER_ID)
     ap.add_argument("--no-master", dest="master", action="store_false")
+    ap.add_argument("--engine", choices=("hailo", "dlib"),
+                    default=str(model_config.face_engine).lower())
     ap.set_defaults(master=True)
     a = ap.parse_args()
     name, target_id, is_master = a.name, a.pid, a.master
-    print(f"Enrolling: name={name} id={target_id} master={is_master}", flush=True)
+    db_path = face_db_path(a.engine)
+    if a.engine == "hailo":
+        encode, dist, isolated = HailoEncoder(), cosine, 0.50
+    else:
+        encode, dist, isolated = biggest_encoding, euclidean, 0.45
+    print(f"Enrolling: name={name} id={target_id} master={is_master} engine={a.engine} "
+          f"db={db_path.name}", flush=True)
     src = FrameSource()
     if not src.ok:
         say("I cannot open my camera.")
@@ -187,7 +237,7 @@ def main():
             if len(embs) >= n and n not in spoken:
                 spoken.add(n)
                 say(txt)
-        frame = src.read()
+        frame, hires = src.read_pair()
         if frame is None:
             time.sleep(0.05)
             continue
@@ -200,7 +250,7 @@ def main():
         if now - last < 0.6:
             time.sleep(0.05)
             continue
-        enc, box = biggest_encoding(frame)
+        enc, box = encode(frame, hires)
         if box is not None:
             n_faces += 1
         if enc is not None:
@@ -219,17 +269,17 @@ def main():
             say("Sorry, I could not see your face clearly. Please try again with more light on your face.")
         return 2
 
-    # Drop only ISOLATED embeddings (no neighbour within 0.45): a side/tilt shot
-    # that encodes poorly and could sit near another person. Keep every real
-    # cluster: close-up and far samples of the same face legitimately sit >0.45
-    # apart in dlib space (far faces are upscaled), and the old "medoid core"
-    # rule dropped the whole close-up cluster, which made her weak at 0.4 m.
+    # Drop only ISOLATED embeddings (no neighbour within `isolated`: 0.45 dlib,
+    # 0.50 cosine): a side/tilt shot that encodes poorly and could sit near
+    # another person. Keep every real cluster: close-up and far samples of the
+    # same face legitimately sit >0.45 apart in dlib space (far faces are
+    # upscaled), and the old "medoid core" rule dropped the whole close-up
+    # cluster, which made her weak at 0.4 m.
     if len(embs) > MIN_OK:
-        P = np.stack(embs)
-        D = np.linalg.norm(P[:, None, :] - P[None, :, :], axis=2)
+        D = np.array([[dist(p, q) for q in embs] for p in embs])
         np.fill_diagonal(D, np.inf)
         nn = D.min(axis=1)
-        keep = [i for i in range(len(embs)) if nn[i] <= 0.45]
+        keep = [i for i in range(len(embs)) if nn[i] <= isolated]
         if MIN_OK <= len(keep) < len(embs):
             dropped = [(widths[i], round(float(nn[i]), 2)) for i in range(len(embs)) if i not in keep]
             print(f"kept {len(keep)}/{len(embs)} embeddings; dropped isolated (px, nearest): {dropped}", flush=True)
@@ -245,22 +295,22 @@ def main():
         "first_seen": now_iso, "last_seen": now_iso,
         "interaction_count": 0, "is_master": is_master,
         "permissions": ["all"] if is_master else ["basic"],
-        "metadata": {"enrolled_via": "reenroll.py", "samples": len(embs),
+        "metadata": {"enrolled_via": "reenroll.py", "samples": len(embs), "engine": a.engine,
                      "enrolled_at": now_iso, "needs_encoding": False,
                      "camera": "picamera2" if src.cm is not None else "cv2",
                      "face_px_min_max": [min(widths), max(widths)] if widths else None,
                      "face_px": sorted(widths)},
     }}
     db = {}
-    if DB_PATH.exists():
+    if db_path.exists():
         try:
-            db = pickle.load(open(DB_PATH, "rb"))
+            db = pickle.load(open(db_path, "rb"))
             db = {k: v for k, v in db.items() if k != target_id}   # replace only this person; keep everyone else
         except Exception:
             db = {}
     db.update(entry)
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    pickle.dump(db, open(DB_PATH, "wb"))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    pickle.dump(db, open(db_path, "wb"))
     try:
         IMAGES_DIR.mkdir(parents=True, exist_ok=True)
         for i, img in enumerate(frames[:5]):
@@ -274,13 +324,13 @@ def main():
     best = 9.0
     t1 = time.time()
     while time.time() - t1 < 8:
-        frame = src.read()
+        frame, hires = src.read_pair()
         if frame is None:
             time.sleep(0.05)
             continue
-        enc, _ = biggest_encoding(frame)
+        enc, _ = encode(frame, hires)
         if enc is not None:
-            d = min(float(np.linalg.norm(np.asarray(enc) - k)) for k in known)
+            d = min(dist(enc, k) for k in known)
             best = min(best, d)
     src.close()
     print(f"self-verify best distance: {best:.3f} (lower=better; match if < {THRESH})", flush=True)

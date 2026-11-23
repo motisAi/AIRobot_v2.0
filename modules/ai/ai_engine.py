@@ -119,6 +119,17 @@ SYSTEM_PROMPT = (
     "guessing from earlier context."
 )
 
+# Compact prompt for the offline NPU brain: it reads slowly (see
+# _query_hailo_npu) and has no tools, so it only needs the persona and the rules.
+NPU_SYSTEM_PROMPT = (
+    "You are {name}, a friendly home robot. You speak out loud: answer in 1 or 2 "
+    "short sentences, no lists, no emojis. Facts about the user, the people you "
+    "see and the moment are given in [Context: ...]; use them, never invent facts "
+    "you were not given, and if you don't know, say so. Only your master may give "
+    "you physical commands."
+)
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️]")
+
 
 @dataclass
 class AIConfig:
@@ -170,6 +181,9 @@ class AIConfig:
     # Hailo-10H NPU via hailo-ollama REST API
     hailo_ollama_url: str = "http://localhost:8000"
     hailo_ollama_model: str = "llama3.2:3b"
+    # "npu" = the LLM runs in this process on the shared NPU (parts_used/hailo_npu.py)
+    hailo_backend: str = "ollama"
+    hailo_llm_hef: str = "data/models/hailo/Qwen3-1.7B-Instruct.hef"
 
     # Web search (see modules/ai/web_search.py)
     web_search_enabled: bool = True
@@ -204,6 +218,8 @@ class AIConfig:
             offline_model_path=a.offline_model_path or "",
             hailo_ollama_url=a.hailo_ollama_url,
             hailo_ollama_model=a.hailo_ollama_model,
+            hailo_backend=str(getattr(a, 'hailo_backend', 'ollama')).lower(),
+            hailo_llm_hef=getattr(a, 'hailo_llm_hef', cls.hailo_llm_hef),
             gemini_model=getattr(a, 'gemini_model', 'gemini-2.0-flash'),
             fallback_order=list(getattr(a, 'fallback_order',
                                         ["groq", "gemini", "hailo"])),
@@ -252,10 +268,13 @@ class AIEngine:
         self._current_user: Optional[str] = None
 
         self.system_prompt = SYSTEM_PROMPT.format(name=behavior_config.robot_name)
+        self.npu_system_prompt = NPU_SYSTEM_PROMPT.format(name=behavior_config.robot_name)
         # Single language switch (behavior.language): reply in Hebrew when set.
         if str(getattr(behavior_config, 'language', 'en')).lower().startswith('he'):
-            self.system_prompt += (" IMPORTANT: always reply in Hebrew (עברית), "
-                                   "regardless of the language of the question.")
+            hebrew = (" IMPORTANT: always reply in Hebrew (עברית), "
+                      "regardless of the language of the question.")
+            self.system_prompt += hebrew
+            self.npu_system_prompt += hebrew
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -311,7 +330,10 @@ class AIEngine:
                 self.logger.info("Anthropic client init failed: %s", exc)
 
         # Local Hailo-10H NPU (always the safety net when reachable).
-        if self._init_hailo_ollama():
+        if self.cfg.hailo_backend == "npu":
+            if self._init_hailo_npu():
+                self._clients["hailo"] = ("hailo_npu", None, Path(self.cfg.hailo_llm_hef).stem)
+        elif self._init_hailo_ollama():
             self._clients["hailo"] = ("hailo", None, self.cfg.hailo_ollama_model)
 
         # Build the ordered chain from config, keeping only available providers.
@@ -343,8 +365,9 @@ class AIEngine:
         Switching hailo-ollama models (e.g. to llama3.2:3b) loads a new HEF into
         the accelerator, which can take many seconds. Doing a tiny request now
         absorbs that cost up front. Safe to call in a background thread.
+        (The in-process NPU brain is already loaded by start().)
         """
-        if "hailo" not in getattr(self, "_clients", {}):
+        if getattr(self, "_clients", {}).get("hailo", ("",))[0] != "hailo":
             return
         try:
             payload = {
@@ -528,7 +551,44 @@ class AIEngine:
             return (resp.content[0].text or "").strip()
         if kind == "hailo":
             return self._query_hailo_messages(messages)
+        if kind == "hailo_npu":
+            return self._query_hailo_npu(messages)
         return ""
+
+    # The offline brain reads its prompt at ~7 ms per token and Python is
+    # frozen meanwhile (2026-11-23: 428 tokens -> 3.1 s before the first word),
+    # so it gets the compact NPU prompt and only the last few exchanges.
+    NPU_MAX_TURNS = 4
+    NPU_PROMPT_TOKENS = 600
+
+    def _query_hailo_npu(self, messages) -> str:
+        """Offline brain on the shared NPU (in-process LLM): compact system
+        prompt + the last few turns (memory/context ride inside the latest user
+        message and are shortened if needed). Raises on failure (the chain falls
+        back to rule-based replies)."""
+        from parts_used.hailo_npu import get_npu
+        npu = get_npu()
+        system = [{"role": "system", "content": self.npu_system_prompt}]
+        turns = [{"role": m["role"], "content": m.get("content") or ""}
+                 for m in messages if m.get("role") in ("user", "assistant")][-self.NPU_MAX_TURNS:]
+        budget = min(self.NPU_PROMPT_TOKENS,
+                     npu.context_capacity() - int(self.cfg.max_tokens) - 64)
+
+        def size(ms):
+            return sum(npu.count_tokens(m["content"]) + 6 for m in ms)
+
+        while len(turns) > 1 and size(system + turns) > budget:
+            turns.pop(0)
+        over = size(system + turns) - budget
+        last = turns[-1]["content"] if turns else ""
+        if over > 0 and last.startswith("[Context:") and "] " in last:
+            # Still too long: shorten the context (web results, memories), keep the question.
+            ctx, question = last.split("] ", 1)
+            keep = max(80, int(len(ctx) * (1 - over / max(1, npu.count_tokens(ctx)))) - 40)
+            turns[-1] = {"role": "user", "content": f"{ctx[:keep]}…] {question}"}
+        reply = npu.chat(system + turns, max_tokens=self.cfg.max_tokens,
+                         temperature=self.cfg.temperature)
+        return _EMOJI.sub("", reply).strip()   # she speaks it; emojis are noise
 
     def _query_hailo_messages(self, messages) -> str:
         """Chat with the local Hailo-10H NPU (hailo-ollama, OpenAI-compatible API).
@@ -909,6 +969,27 @@ class AIEngine:
                     if (m.get("name") or m.get("model"))]
         except Exception:
             return []
+
+    def _init_hailo_npu(self) -> bool:
+        """Load the offline brain onto the shared NPU NOW. It blocks ~30 s and
+        freezes every Python thread (the genai binding keeps the GIL), which is
+        why start() runs before main.py starts the camera/audio/web threads —
+        and before the face models are configured (that order costs 0.4 s,
+        the other way round they wait for the whole load)."""
+        try:
+            from parts_used.hailo_npu import get_npu
+        except Exception as exc:
+            self.logger.info("NPU brain unavailable: %s", exc)
+            return False
+        hef = Path(self.cfg.hailo_llm_hef)
+        if not hef.is_absolute():
+            hef = PROJECT_ROOT / hef
+        self.logger.info("Loading the offline brain onto the Hailo NPU (%s, ~30 s)...", hef.name)
+        if not get_npu().load_llm(hef):
+            return False
+        self._backend = "hailo_npu"
+        self.logger.info("AI engine: Hailo-10H NPU brain %s (in-process)", hef.name)
+        return True
 
     def _init_hailo_ollama(self) -> bool:
         """Select an actually-available hailo-ollama model on the Hailo-10H."""

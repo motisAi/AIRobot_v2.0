@@ -101,6 +101,15 @@ class ModelConfig:
     # Faces narrower than this (px) are detected/tracked but never given an
     # identity: 70 px ≈ 1.2 m on the 120° lens; below that dlib guesses.
     face_min_recognize_px: int = 70
+    # Face engine: "hailo" (SCRFD + ArcFace on the NPU, own database
+    # face_db_arcface.pkl) | "dlib" (YuNet + dlib on the CPU, face_db.pkl).
+    face_engine: str = "dlib"
+    face_hailo_detector: str = "scrfd_10g"      # data/models/hailo/<name>.hef
+    face_hailo_embedder: str = "arcface_r50"
+    face_hailo_min_score: float = 0.5
+    face_hailo_tiles: bool = True               # extra tiled passes for far faces
+    face_arcface_threshold: float = 0.60        # cosine distance (similarity >= 0.40)
+    face_arcface_confident: float = 0.45        # similarity >= 0.55: no margin check
     # Liveness (anti-photo) monitor: MediaPipe FaceMesh blink check on the
     # largest face (modules/vision/liveness.py). Policy lives in SecurityConfig.
     liveness_enabled: bool = True
@@ -429,6 +438,10 @@ class AIConfig:
     # On-device Hailo-10H NPU LLM (hailo-ollama REST server)
     hailo_ollama_url: str = os.getenv("HAILO_OLLAMA_URL", "http://localhost:8000")
     hailo_ollama_model: str = os.getenv("HAILO_OLLAMA_MODEL", "qwen2.5-instruct:1.5b")
+    # "npu" = run the LLM inside Stella's process on the shared NPU (vision can
+    # use the chip too) | "ollama" = the hailo-ollama server (locks the chip).
+    hailo_backend: str = "ollama"
+    hailo_llm_hef: str = "data/models/hailo/Qwen3-1.7B-Instruct.hef"
 
     # CPU offline fallback (llama.cpp GGUF) — optional
     offline_model_path: str = os.getenv("OFFLINE_MODEL_PATH", "")

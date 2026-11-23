@@ -17,7 +17,10 @@ behavior:
   greeting_message: "Hi {name}, how can I help you?"
   goodbye_message: "Goodbye! Talk to you later."
   unknown_person_response: "Hello! I don't think we've met. What's your name?"
-  learn_new_faces: true          # auto-remember new people it meets
+  # TEMP false (2026-11-23 night): the new ArcFace face DB is empty until Moti
+  # re-enrols, so she re-greeted him as a stranger every minute. Set back to
+  # true after the enrolment.
+  learn_new_faces: false         # auto-remember new people it meets
   learn_new_objects: true
   remember_conversations: true   # save chat history per user
   max_memories: 1000
@@ -56,9 +59,13 @@ ai:
 
   anthropic_model: "claude-sonnet-4-20250514"
 
-  # On-device NPU model (used for local mode / offline fallback).
-  # NOTE: llama3.2:3b is installed but TOO SLOW on this NPU (85s warmup, queries
-  # time out). qwen2.5-instruct:1.5b is the only responsive local model (~5s).
+  # On-device NPU brain (used for local mode / offline fallback).
+  # hailo_backend "npu": Qwen3-1.7B runs INSIDE Stella on the shared Hailo-10H
+  # (parts_used/hailo_npu.py), so the face models can use the chip too. Loaded
+  # once at start-up (~30 s). The hailo-ollama service is stopped/disabled: a
+  # model loaded there locks the chip. "ollama" = the old server path below.
+  hailo_backend: "npu"
+  hailo_llm_hef: "data/models/hailo/Qwen3-1.7B-Instruct.hef"
   hailo_ollama_url: "http://localhost:8000"
   hailo_ollama_model: "qwen3:1.7b"
 
@@ -255,7 +262,21 @@ hardware:
 
 # ------------------------------------------------------------------ model tuning
 model:
-  # Face recognition (runs on CPU via OpenCV + dlib; no cloud, no key)
+  # Face recognition (local, no cloud, no key).
+  # face_engine "hailo": SCRFD-10G finds faces + landmarks and ArcFace-R50 makes
+  # 512-d fingerprints on the Hailo NPU (~10x less CPU than YuNet + dlib; it kept
+  # Moti and Orr far apart where dlib overlapped). Own database
+  # data/faces/face_db_arcface.pkl — enrol with tools/reenroll.py.
+  # "dlib": YuNet + dlib on the CPU (face_db.pkl); also the automatic fallback
+  # if the NPU cannot be opened.
+  face_engine: "hailo"
+  face_hailo_detector: "scrfd_10g"       # data/models/hailo/<name>.hef
+  face_hailo_embedder: "arcface_r50"
+  face_hailo_min_score: 0.5
+  face_hailo_tiles: true                 # extra tiled passes so far faces stay detectable
+  face_arcface_threshold: 0.60           # cosine distance: match if similarity >= 0.40
+  face_arcface_confident: 0.45           # similarity >= 0.55: accepted without the margin check
+  # Below: the dlib engine
   face_backend: "yunet"                 # yunet (DNN, accurate) | opencv (Haar, fallback)
   # dlib embeddings need EUCLIDEAN distance (~0.6), NOT cosine. Cosine made a
   # stranger look identical to the master. Lower threshold = stricter.
@@ -270,7 +291,7 @@ model:
   # own thread at ~15 fps on the face crop (modules/vision/liveness.py).
   liveness_enabled: true
   liveness_fps: 15
-  # Object detection: runs on the CPU via OpenCV-DNN (data/models/yolov8n.onnx). The Hailo NPU serves only the offline LLM.
+  # Object detection: runs on the CPU via OpenCV-DNN (data/models/yolov8n.onnx). The Hailo NPU serves faces + the offline brain.
   object_model: "yolov8n"
   object_confidence_threshold: 0.5
   # Voice (Text-to-Speech). Piper = free, offline, natural neural voice.
@@ -302,8 +323,9 @@ model:
 
 # ------------------------------------------------------------------ system
 system:
-  enable_hailo: false            # leave the Hailo NPU for hailo-ollama (offline LLM); object detection runs
-                                 # on the CPU (OpenCV-DNN) and scene understanding on the cloud VLM, not the NPU
+  enable_hailo: false            # keep false: the old HailoDetector opens its OWN VDevice, which would clash
+                                 # with the shared one (faces + offline brain, parts_used/hailo_npu.py); object
+                                 # detection runs on the CPU (OpenCV-DNN), scene understanding on the cloud VLM
 
   frame_skip: 8                  # process every Nth camera frame (higher = lighter CPU)
   auto_learning_enabled: true
