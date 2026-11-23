@@ -110,6 +110,11 @@ hand:
   wave_on_greeting: true         # wave hello when she greets someone
   wave_on_goodbye: true          # wave when she says goodbye
   middle_finger_on_insult: true  # cheeky: middle finger when insulted
+  # The 5-servo arm on the same ESP32 (PCA9685 ch5-9). true: the greeting wave lifts the
+  # wrist toward the camera first, and a NEW person is offered a handshake while she asks
+  # their name (wrist shake + home ~12 s later). false: fingers only, the arm never moves.
+  arm_gestures: true
+  arm_home: [1660, 2119, 2650, 2200, 1516]   # roll, pitch, elbow, shoulder, base - must match the firmware's home
 
 # ------------------------------------------------------------------ microcontroller
 # Bridge to an ESP32 / Pi Zero / Arduino for real-world commands

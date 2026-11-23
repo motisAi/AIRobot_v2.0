@@ -1,9 +1,16 @@
-"""Robotic hand control — persistent serial link to the ESP32 gesture firmware.
+"""Robotic hand + arm control — persistent serial link to the ESP32 firmware.
 
 Opens the serial port ONCE and holds it, so the ESP32 keeps its pose between
-commands (no reset-per-command). The single connect at startup resets the ESP32,
-which homes it to a closed fist. Stella then just sends short gesture names
-("hello", "middle", "thumbs", ...) and the ESP32 performs the smooth motion.
+commands (no reset-per-command). The single connect at startup resets the ESP32;
+its servos stay limp (or keep holding, after an ESP32-only reset) until commanded.
+Stella sends short gesture names ("hello", "middle", "thumbs", ...) and the ESP32
+performs the smooth motion.
+
+Arm routines (the 5-servo arm on the same board, PCA9685 ch5-9): a routine is a
+list of firmware commands; after each one the firmware prints a "done" line
+(pose done / home reached / "(chN) at" / the gesture's name), so the routine
+flows step to step without fixed pauses. Routines run on a background thread,
+one at a time; `hand.arm_gestures: false` turns them off (fingers only).
 """
 
 from __future__ import annotations
@@ -33,9 +40,35 @@ GESTURES = {
     "lower": "fist", "rest": "fist", "lower_hand": "fist",
 }
 
+# --- arm routines (values are the firmware's COMMANDED microseconds) ---
+ARM_CH = (5, 6, 7, 8, 9)                          # wrist roll, wrist pitch, elbow, shoulder, base
+DEFAULT_ARM_HOME = (1660, 2119, 2650, 2200, 1516)  # must match the firmware's built-in home
+WRIST_UP = 750                                    # wrist pitch all the way up (toward the camera) from home
+HANDSHAKE_POSE = "pose 1660 1429 1660 1108 1426"  # roll pitch elbow shoulder base: forearm out, upper arm vertical
+PALM_SIDEWAYS = "j 5 2560"                        # wrist roll to its end: palm on its side, thumb up
+WRIST_SHAKE = "osc 6 100 700 4"                   # the shake is done by the wrist (the elbow overloads)
+STEP_TIMEOUT = 30.0                               # s without a step's done line -> stop the routine
+ARM_SPEED = 6                                     # firmware `spd` (us per 20 ms tick; wrist x1.8, shoulder x0.8)
+
+
+def _done_test(cmd: str):
+    """How the firmware reports that `cmd` has finished, or None for an instant command."""
+    w = cmd.split()
+    if w[0] == "pose":
+        return lambda line: line == "pose done"
+    if w[0] == "home":
+        return lambda line: line == "home reached"
+    if w[0] in ("j", "osc") and len(w) > 1 and w[1].isdigit() and int(w[1]) >= 5:
+        tag = f"(ch{w[1]}) at"
+        return lambda line: tag in line
+    if w[0] in ("hello", "open", "fist"):
+        return lambda line: line == w[0]
+    return None
+
 
 class Hand:
-    def __init__(self, port="/dev/ttyUSB0", baud=115200, enabled=True, link=None):
+    def __init__(self, port="/dev/ttyUSB0", baud=115200, enabled=True, link=None,
+                 arm_gestures=True, arm_home=None):
         # link: an object with send_line(str)->bool and an `available` property
         # (the EyeController). When given, the hand shares that ONE serial link
         # because the hand and eyes are the same ESP32-S3 on one USB cable; the
@@ -46,6 +79,11 @@ class Hand:
         self.enabled = bool(enabled) and (SERIAL_OK or link is not None)
         self._ser = None
         self._lock = threading.Lock()
+        # arm routines need the hand's own serial port (they read the done lines)
+        self.arm_gestures = bool(arm_gestures)
+        self.arm_home = tuple(arm_home) if arm_home and len(arm_home) == 5 else DEFAULT_ARM_HOME
+        self._busy = False
+        self._abort = False
         if self._link is None and self.enabled:
             self._connect()
 
@@ -114,10 +152,96 @@ class Hand:
             logger.info("unknown gesture: %s", name)
             return False
         logger.info("gesture: %s", cmd)
+        if cmd == "hello":
+            return self.wave()
+        if self._busy:
+            logger.info("arm routine running - gesture %s skipped", cmd)
+            return False
         return self.send(cmd)
 
+    # ---------------------------------------------------------------- arm routines
+    @property
+    def arm_busy(self) -> bool:
+        return self._busy
+
+    def _arm_ready(self):
+        """Switch on any limp arm joint at its home value (a limp arm rests at home).
+        A joint that is already on just answers 'already ON'. Also sets the arm speed
+        (an ESP32 reset puts it back to the firmware default)."""
+        return [f"spd {ARM_SPEED}"] + [f"en {c} {v}" for c, v in zip(ARM_CH, self.arm_home)]
+
+    def _run_steps(self, name, steps):
+        ser = self._ser
+        try:
+            with self._lock:
+                ser.reset_input_buffer()
+            for cmd in steps:
+                test = _done_test(cmd)
+                with self._lock:
+                    ser.write((cmd + "\n").encode())
+                if test is None:
+                    continue
+                end = time.time() + STEP_TIMEOUT
+                while True:
+                    if self._abort:
+                        logger.info("arm routine %s stopped", name)
+                        return
+                    if time.time() > end:
+                        logger.warning("arm routine %s: '%s' never finished - stopped", name, cmd)
+                        return
+                    line = ser.readline().decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    if "ALL LIMP" in line or "PCA9685 reset" in line:
+                        logger.warning("arm routine %s stopped: %s", name, line)
+                        return
+                    if test(line):
+                        break
+            logger.info("arm routine %s done", name)
+        except Exception as exc:
+            logger.warning("arm routine %s failed: %s", name, exc)
+        finally:
+            self._busy = False
+
+    def _start_routine(self, name, steps) -> bool:
+        if not (self.arm_gestures and self.available and self._link is None):
+            return False
+        if self._busy:
+            logger.info("arm busy - %s skipped", name)
+            return False
+        self._busy, self._abort = True, False
+        logger.info("arm routine: %s", name)
+        threading.Thread(target=self._run_steps, args=(name, steps),
+                         daemon=True, name=f"arm-{name}").start()
+        return True
+
+    def wave(self):
+        """Greeting: wrist all the way up (toward the camera), finger wave, home.
+        Fingers-only wave when the arm routines are off or busy."""
+        if self._start_routine("wave", self._arm_ready() + [f"j 6 {WRIST_UP}", "hello", "home"]):
+            return True
+        return False if self._busy else self.send("hello")
+
+    def offer_handshake(self) -> bool:
+        """Raise the hand to the handshake pose (palm sideways, hand open) and hold it."""
+        return self._start_routine("offer handshake",
+                                   self._arm_ready() + [HANDSHAKE_POSE, PALM_SIDEWAYS, "open"])
+
+    def shake_and_home(self, wait_for_offer=30.0) -> None:
+        """Shake with the wrist, then go home. Runs on its own thread; first waits
+        (up to `wait_for_offer` s) for a running offer to finish."""
+        def _go():
+            t0 = time.time()
+            while self._busy and time.time() - t0 < wait_for_offer:
+                time.sleep(0.2)
+            self._start_routine("shake", [WRIST_SHAKE, "home"])
+        threading.Thread(target=_go, daemon=True, name="arm-shake-wait").start()
+
+    def stop_arm(self):
+        """Stop a running routine after its current step (the arm keeps holding)."""
+        self._abort = True
+
     # convenience wrappers
-    def wave(self): return self.send("hello")
     def fist(self): return self.send("fist")
     def open_hand(self): return self.send("open")
     def thumbs_up(self): return self.send("thumbs")

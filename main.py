@@ -459,7 +459,9 @@ class AIRobot:
                     port=_port,
                     baud=getattr(hand_config, 'baud', 115200),
                     enabled=True,
-                    link=self.eyes)
+                    link=self.eyes,
+                    arm_gestures=getattr(hand_config, 'arm_gestures', True),
+                    arm_home=getattr(hand_config, 'arm_home', None))
                 self.logger.info("✓ Robotic hand ready (%s)" %
                                  ("shared eyes link" if self.eyes is not None else _port)
                                  if self.hand.available
@@ -764,14 +766,30 @@ class AIRobot:
                     return
                 if now - getattr(self, '_last_unknown_session', 0) > 60:
                     self._last_unknown_session = now
-                    # Wave hello to the new person, then greet/enroll them.
+                    # Offer the new person a handshake (arm) while she asks their name,
+                    # then greet/enroll them; the shake itself follows once they have
+                    # answered (~12 s). Without the arm: a plain finger wave.
                     if self.hand is not None and getattr(self.hand, 'available', False):
                         try:
-                            self.hand.wave()
+                            if getattr(self.hand, 'offer_handshake', None) and self.hand.offer_handshake():
+                                threading.Thread(target=self._finish_handshake, args=(conv,),
+                                                 daemon=True, name="handshake").start()
+                            else:
+                                self.hand.wave()
                         except Exception:
                             pass
-                    self.logger.info("Unknown face — waving + starting greet/enroll conversation")
+                    self.logger.info("Unknown face — offering a handshake + starting greet/enroll conversation")
                     conv.start_session()
+
+    def _finish_handshake(self, conv, max_wait=12.0):
+        """Shake the offered hand once the visitor has answered (their session ended)
+        or after max_wait s, whichever comes first; the arm then goes home.
+        Later (ArUco markers): wait until the camera sees their hand in hers."""
+        t0 = time.time()
+        time.sleep(4.0)                       # the pose + her question come first
+        while time.time() - t0 < max_wait and getattr(conv, 'active', False):
+            time.sleep(0.5)
+        self.hand.shake_and_home()
 
     def _welcome_master(self, name="Moti", was_armed=False):
         """Wave + a spoken welcome when the master re-appears. If a cloud emotion

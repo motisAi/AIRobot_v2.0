@@ -444,6 +444,8 @@ class HandConfig:
     wave_on_greeting: bool = True        # wave hello when Stella greets someone
     wave_on_goodbye: bool = True         # wave when saying goodbye
     middle_finger_on_insult: bool = True # cheeky: raise the middle finger when insulted
+    arm_gestures: bool = True            # arm joins in: wrist-up greeting wave, handshake for new people
+    arm_home: list = field(default_factory=lambda: [1660, 2119, 2650, 2200, 1516])  # roll pitch elbow shoulder base (= firmware home)
 
 
 @dataclass
