@@ -159,6 +159,7 @@ class LivenessMonitor:
         if now - self._frame_time < 1.0 / self.fps:
             return
         self._frame = frame.image
+        self._hires = getattr(frame, "hires", None)
         self._frame_time = now
         self._new_frame.set()
 
@@ -277,6 +278,7 @@ class LivenessMonitor:
                 img = getattr(f, "image", None)
                 if img is not None and img is not self._frame:
                     self._frame = img
+                    self._hires = getattr(f, "hires", None)   # same frame, sharper copy (or None)
                     self.frames_offered += 1
                     return img
                 time.sleep(period / 4.0)
@@ -312,12 +314,19 @@ class LivenessMonitor:
                 time.sleep(rest)
 
     def _process(self, frame: np.ndarray, box: Box):
-        x, y, w, h = box
-        H, W = frame.shape[:2]
+        # Cut the crop from the camera's sharper copy of this frame when there is
+        # one (hardware.camera_hires): same field of view, s x the pixels, so the
+        # eyes stay measurable further away. Boxes stay in `frame` pixels.
+        src, s = frame, 1.0
+        hires = getattr(self, "_hires", None)
+        if hires is not None and hires.shape[1] > frame.shape[1]:
+            src, s = hires, hires.shape[1] / float(frame.shape[1])
+        x, y, w, h = (int(v * s) for v in box)
+        H, W = src.shape[:2]
         pad = int(0.5 * max(w, h))
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(W, x + w + pad), min(H, y + h + pad)
-        crop = frame[y0:y1, x0:x1]
+        crop = src[y0:y1, x0:x1]
         if crop.size == 0:
             return
         scale = 1.0
@@ -340,8 +349,8 @@ class LivenessMonitor:
         lm = res.multi_face_landmarks[0].landmark
         ch, cw = rgb.shape[:2]
         pts = np.array([(p.x * cw, p.y * ch) for p in lm], dtype=np.float32)
-        xs = pts[:, 0] / scale + x0
-        ys = pts[:, 1] / scale + y0
+        xs = (pts[:, 0] / scale + x0) / s          # back to `frame` pixels for the track box
+        ys = (pts[:, 1] / scale + y0) / s
         bx0, by0, bx1, by1 = float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
         with self._lock:
             self._track_box = (int(bx0), int(by0), int(bx1 - bx0), int(by1 - by0))

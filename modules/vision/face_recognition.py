@@ -252,7 +252,9 @@ class FaceRecognitionModule:
         if not self.running:
             return
         if not self.frame_queue.full():
-            self.frame_queue.put(frame.image)
+            # (frame, the camera's sharper copy or None): faces are detected on the
+            # frame but cut from the sharp copy (hardware.camera_hires).
+            self.frame_queue.put((frame.image, getattr(frame, "hires", None)))
     
     def stop(self):
         """Stop face recognition system"""
@@ -282,14 +284,16 @@ class FaceRecognitionModule:
         while self.running:
             try:
                 # Get frame from queue
-                frame = self.frame_queue.get(timeout=0.5)
-                
+                item = self.frame_queue.get(timeout=0.5)
+                frame, hires = item if isinstance(item, tuple) else (item, None)
+
                 # Skip frames for performance
                 self.frame_skip_counter += 1
                 if self.frame_skip_counter % self.frame_skip != 0:
                     continue
-                
-                # Process frame
+
+                # Process frame (the sharp copy rides along for the face crops)
+                self._hires = hires
                 self._process_frame(frame)
                 
             except queue.Empty:
@@ -297,6 +301,17 @@ class FaceRecognitionModule:
             except Exception as e:
                 self.logger.error(f"Recognition error: {e}")
     
+    def _sharp_source(self, frame: np.ndarray, face_area):
+        """What to cut a face from: the camera's sharper copy of this frame when
+        there is one (same instant + field of view, so the box just scales), else
+        the frame itself. Returns (image, box, scale)."""
+        hires = getattr(self, "_hires", None)
+        if hires is None or frame is None or face_area is None:
+            return frame, face_area, 1.0
+        s = hires.shape[1] / float(frame.shape[1])
+        x, y, w, h = face_area
+        return hires, (int(x * s), int(y * s), int(w * s), int(h * s)), s
+
     def _enhance_low_light(self, frame: np.ndarray) -> np.ndarray:
         """Adaptively brighten dark frames (gamma) for low-light face recog."""
         if not getattr(hardware_config, 'camera_low_light_boost', True):
@@ -355,7 +370,9 @@ class FaceRecognitionModule:
                 # the 120° lens) dlib guesses — a 30 px face at 2.8 m was called
                 # "Moti" and a 56 px one "Orr". Tiny faces are still tracked and
                 # drawn (presence, gaze) but get no identity and no event.
-                too_small = face_area[2] < self.min_recognize_px
+                # Counted in the pixels the face is actually cut from (the sharp
+                # copy has ~1.8x more), so identity reaches further with it.
+                too_small = face_area[2] * self._sharp_source(frame, face_area)[2] < self.min_recognize_px
                 if too_small:
                     person_id, similarity = 'unknown', 0.0
                 else:
@@ -418,7 +435,8 @@ class FaceRecognitionModule:
                 # encode exactly like recognition does (a bare crop makes dlib's
                 # compute_face_descriptor raise 'incompatible function arguments').
                 if self.learning_mode and person_id == 'unknown' and not too_small:
-                    self.learning_samples.append((frame.copy(), face_area))
+                    src, box, _ = self._sharp_source(frame, face_area)
+                    self.learning_samples.append((src.copy(), box))
             
             # Update results
             self.face_locations = [f['location'] for f in recognized_faces]
@@ -575,8 +593,8 @@ class FaceRecognitionModule:
             embedding = None
             if FACE_RECOGNITION_AVAILABLE:
                 if full_frame is not None and face_area is not None:
-                    embedding = encode_face_from_frame(
-                        full_frame, face_area, self.target_face_px)
+                    src, box, _ = self._sharp_source(full_frame, face_area)
+                    embedding = encode_face_from_frame(src, box, self.target_face_px)
                 else:
                     # Fallback: try with the bare cropped face image
                     rgb_face = cv2.cvtColor(face_image, cv2.COLOR_BGR2RGB)

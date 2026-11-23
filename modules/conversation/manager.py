@@ -388,6 +388,10 @@ class ConversationManager:
         if self._maybe_insult(text):
             return
 
+        # "Nice to meet you" / "shake my hand" -> her arm offers a handshake.
+        if self._maybe_handshake(text):
+            return
+
         # Sleep / nap mode — she dozes off; only the wake word brings her back.
         if self._maybe_sleep(text):
             return
@@ -529,9 +533,9 @@ class ConversationManager:
                 "name": "stop_music", "description": "Stop the music that is currently playing.",
                 "parameters": {"type": "object", "properties": {}}}},
             {"type": "function", "function": {
-                "name": "do_gesture", "description": "Make a hand gesture. wave (greet/bye), thumbs_up (pleased), point, peace, open, fist, count. middle_finger = raise 3s then lower. middle_finger_hold = raise and KEEP up until asked to lower. rest = lower the hand back to a fist.",
+                "name": "do_gesture", "description": "Make a hand gesture with your robotic arm and hand. wave (greet/bye), handshake (shake someone's hand: you hold your open hand out to them for a few seconds, shake it, then lower your arm - use it when asked to shake hands or when you meet someone), thumbs_up (pleased), point, peace, open, fist, count. middle_finger = raise 3s then lower. middle_finger_hold = raise and KEEP up until asked to lower. rest = lower the hand back to a fist.",
                 "parameters": {"type": "object", "properties": {
-                    "name": {"type": "string", "enum": ["wave", "thumbs_up", "point", "peace", "open", "fist", "count", "middle_finger", "middle_finger_hold", "rest"]},
+                    "name": {"type": "string", "enum": ["wave", "handshake", "thumbs_up", "point", "peace", "open", "fist", "count", "middle_finger", "middle_finger_hold", "rest"]},
                     "number": {"type": "integer", "description": "for count: how many fingers to hold up (0-5)"}},
                     "required": ["name"]}}},
         ]
@@ -953,6 +957,31 @@ class ConversationManager:
         "Aww, someone woke up grumpy.", "Noted. Filed under 'rude'.",
         "Wow. And you kiss people with that mouth?", "Right back at you, buddy.",
         "See yourself in the mirror lately?", "Ouch. Anyway, moving on.")
+
+    HANDSHAKE_ASK = ("shake my hand", "shake hands", "shake your hand", "let's shake",
+                     "lets shake", "give me your hand")
+    # Greetings and mentions: she shakes AND still answers ("what's a handshake?").
+    HANDSHAKE_GREET = ("nice to meet you", "pleased to meet you", "good to meet you",
+                       "glad to meet you", "great to meet you", "handshake", "hand shake")
+
+    def _maybe_handshake(self, text: str) -> bool:
+        """Offer a handshake when asked ('shake my hand') or greeted ('nice to meet
+        you'). Returns True only for a direct request (she answers it herself); a
+        greeting still goes on to her normal reply."""
+        t = text.lower()
+        asked = any(p in t for p in self.HANDSHAKE_ASK)
+        if not (asked or any(p in t for p in self.HANDSHAKE_GREET)):
+            return False
+        hand = getattr(self.robot, 'hand', None)
+        if not (hand and getattr(hand, 'available', False) and hasattr(hand, 'handshake')):
+            return False
+        if not getattr(hand, 'arm_busy', False):
+            hand.handshake()
+        if asked:
+            self._speak(random.choice(("Sure, here's my hand.", "With pleasure!",
+                                       "Of course, put it there!")))
+            return True
+        return False
 
     def _maybe_insult(self, text: str) -> bool:
         """Cheeky: raise the middle finger when insulted, and hold a grudge until

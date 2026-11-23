@@ -49,13 +49,17 @@ FrameCallback = Callable[["Frame"], None]
 class Frame:
     """Immutable snapshot of a single camera frame with metadata."""
 
-    __slots__ = ("image", "index", "timestamp", "resolution")
+    __slots__ = ("image", "index", "timestamp", "resolution", "hires")
 
-    def __init__(self, image, index: int, timestamp: float, resolution: Tuple[int, int]):
+    def __init__(self, image, index: int, timestamp: float, resolution: Tuple[int, int],
+                 hires=None):
         self.image = image          # numpy ndarray (BGR)
         self.index = index          # monotonic frame counter
         self.timestamp = timestamp  # time.time() when captured
         self.resolution = resolution
+        # Same instant, same field of view, more pixels (BGR) - or None. Scale a box
+        # from `image` by hires.shape[1] / image.shape[1] to cut a sharper crop.
+        self.hires = hires
 
 
 class CameraManager:
@@ -75,6 +79,10 @@ class CameraManager:
         self.hflip: bool = bool(getattr(hardware_config, "camera_hflip", False))
         self.vflip: bool = bool(getattr(hardware_config, "camera_vflip", False))
         self.swap_rb: bool = bool(getattr(hardware_config, "camera_swap_rb", False))
+        # Optional sharper second stream (CSI only): main = hires, lores = resolution.
+        hr = list(getattr(hardware_config, "camera_hires", None) or [])
+        self.hires: Optional[Tuple[int, int]] = (int(hr[0]), int(hr[1])) if len(hr) == 2 else None
+        self._dual = False                        # True once picamera2 runs both streams
 
         self._mode: Optional[str] = None          # 'picamera2' | 'opencv'
         self._cap: Optional[cv2.VideoCapture] = None
@@ -152,12 +160,31 @@ class CameraManager:
             transform = Transform(hflip=1 if self.hflip else 0,
                                   vflip=1 if self.vflip else 0)
             # RGB888 in picamera2 is byte-ordered BGR -> directly OpenCV-ready.
-            config = picam2.create_video_configuration(
-                main={"size": (w, h), "format": "RGB888"},
-                transform=transform,
-                buffer_count=4,
-            )
-            picam2.configure(config)
+            self._dual = False
+            if self.hires and self.hires[0] > w:
+                # Two streams from one capture, scaled by the ISP: main = sharp copy
+                # for face crops, lores = the normal frame every consumer uses.
+                try:
+                    config = picam2.create_video_configuration(
+                        main={"size": self.hires, "format": "RGB888"},
+                        lores={"size": (w, h), "format": "RGB888"},
+                        transform=transform,
+                        buffer_count=4,
+                        controls={"FrameRate": float(self.fps)},   # no more frames than needed (CPU)
+                    )
+                    picam2.configure(config)
+                    self._dual = True
+                except Exception as exc:
+                    self.logger.warning("hires stream %s not available (%s) - single stream",
+                                        self.hires, exc)
+            if not self._dual:
+                config = picam2.create_video_configuration(
+                    main={"size": (w, h), "format": "RGB888"},
+                    transform=transform,
+                    buffer_count=4,
+                    controls={"FrameRate": float(self.fps)},
+                )
+                picam2.configure(config)
             # Continuous autofocus (IMX708 Module 3 has an AF actuator). Best
             # effort — older libcamera/sensors may not support it.
             try:
@@ -168,8 +195,9 @@ class CameraManager:
             time.sleep(0.5)
             picam2.capture_array()  # warm read (raises if the pipeline is unhappy)
             self._picam2 = picam2
-            self.logger.info("picamera2 CSI camera started (%dx%d, hflip=%s, vflip=%s)",
-                             w, h, self.hflip, self.vflip)
+            self.logger.info("picamera2 CSI camera started (%dx%d%s, hflip=%s, vflip=%s)",
+                             w, h, (" + hires %dx%d" % self.hires) if self._dual else "",
+                             self.hflip, self.vflip)
             return True
         except Exception as exc:
             self.logger.warning("picamera2 start failed (%s) — falling back to USB", exc)
@@ -182,12 +210,19 @@ class CameraManager:
             return False
 
     def _read_picamera2(self):
-        """Grab one BGR frame from picamera2, or None on failure."""
+        """Grab one frame from picamera2 -> (BGR image, BGR hires or None), or
+        (None, None) on failure."""
         try:
-            image = self._picam2.capture_array()  # HxWx3, BGR (RGB888 byte order)
+            if self._dual:
+                (hires, image), _meta = self._picam2.capture_arrays(["main", "lores"])
+            else:
+                image, hires = self._picam2.capture_array(), None  # HxWx3, BGR (RGB888 byte order)
         except Exception as exc:
             self.logger.warning("picamera2 read failed: %s", exc)
-            return None
+            return None, None
+        return self._as_bgr(image), (self._as_bgr(hires) if hires is not None else None)
+
+    def _as_bgr(self, image):
         if self.swap_rb:
             image = image[:, :, ::-1]
         # Ensure a contiguous 3-channel BGR uint8 array for downstream OpenCV.
@@ -334,7 +369,7 @@ class CameraManager:
                         time.sleep(2.0)
                         self._reopen()
                         continue
-                    image = self._read_picamera2()
+                    image, hires = self._read_picamera2()
                     if image is None:
                         time.sleep(0.05)
                         continue
@@ -345,6 +380,7 @@ class CameraManager:
                         self._reopen()
                         continue
                     ok, image = self._cap.read()
+                    hires = None
                     if not ok or image is None:
                         self.logger.warning("Frame read failed")
                         time.sleep(0.05)
@@ -356,6 +392,7 @@ class CameraManager:
                     index=self._frame_index,
                     timestamp=time.time(),
                     resolution=(image.shape[1], image.shape[0]),
+                    hires=hires,
                 )
                 self._latest_frame = frame
 

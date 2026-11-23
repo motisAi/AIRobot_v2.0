@@ -483,6 +483,25 @@ class AIRobot:
         except Exception as e:
             self.logger.error("✗ Hand mirror init failed: %s", e)
 
+        # --- Hand offer (MediaPipe): an open hand held out to her -> handshake ---
+        self.hand_offer = None
+        try:
+            if (self.hand is not None and getattr(hand_config, 'handshake_on_reach', False)
+                    and getattr(self.hand, 'handshake', None)):
+                from modules.vision.hand_offer import HandOfferWatcher
+                fm = self.modules.get('face_recognition')
+                self.hand_offer = HandOfferWatcher(
+                    self.camera_manager, on_offer=self.hand.handshake,
+                    presence=lambda: bool(getattr(fm, 'face_locations', None)),
+                    busy=lambda: (getattr(self.hand, 'arm_busy', False)
+                                  or getattr(self.hand_mirror, 'active', False)),
+                    min_width=float(getattr(hand_config, 'reach_min_width', 0.14)),
+                    hold_s=float(getattr(hand_config, 'reach_hold_s', 0.9)))
+                self.hand_offer.start()
+                self.logger.info("✓ Hand offer watcher ready (hold an open hand out to shake)")
+        except Exception as e:
+            self.logger.error("✗ Hand offer init failed: %s", e)
+
         # --- RC toy chassis (parts_used/rc_toy.py) — no-op until rc_toy.connected ---
         self.rc_toy = None
         try:

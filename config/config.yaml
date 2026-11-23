@@ -60,7 +60,7 @@ ai:
   # NOTE: llama3.2:3b is installed but TOO SLOW on this NPU (85s warmup, queries
   # time out). qwen2.5-instruct:1.5b is the only responsive local model (~5s).
   hailo_ollama_url: "http://localhost:8000"
-  hailo_ollama_model: "qwen2.5-instruct:1.5b"
+  hailo_ollama_model: "qwen3:1.7b"
 
   max_tokens: 512
   temperature: 0.7
@@ -115,6 +115,12 @@ hand:
   # their name (wrist shake + home ~12 s later). false: fingers only, the arm never moves.
   arm_gestures: true
   arm_home: [1660, 2119, 2650, 2200, 1516]   # roll, pitch, elbow, shoulder, base - must match the firmware's home
+  # Shake a hand held out to her: an OPEN hand, CLOSE to the camera (wider than
+  # reach_min_width of the frame), held STILL for reach_hold_s, while she sees a person.
+  # (Spoken "nice to meet you" / "shake my hand" always works.) Off until tuned.
+  handshake_on_reach: false
+  reach_min_width: 0.14
+  reach_hold_s: 0.9
 
 # ------------------------------------------------------------------ microcontroller
 # Bridge to an ESP32 / Pi Zero / Arduino for real-world commands
@@ -172,7 +178,15 @@ hardware:
   camera_backend: "auto"         # auto | picamera2 | opencv
   camera_index: 0                # /dev/video0 (USB/UVC fallback only)
   camera_resolution: [1280, 720]
-  camera_fps: 30
+  # A sharper copy of each frame (CSI, scaled by the camera's ISP - almost no CPU):
+  # faces are DETECTED on camera_resolution but CUT from this for recognition and
+  # the blink check (~1.8x the pixels per face -> identity to ~2 m, blinks to ~1 m).
+  # [] = off (everything uses camera_resolution, as before).
+  camera_hires: [2304, 1296]
+  # The CSI camera is held to this rate (was effectively ~18 with one stream; the
+  # dual stream ran at 30 and every frame consumer did 1.7x the work). Recognition,
+  # blinks (~150 ms) and the guard are fine at 18.
+  camera_fps: 18
   # Module 3 is mounted upside-down in the head -> flip in software (both flips
   # = 180 deg). Re-mounted the camera? Run tools/camera_orientation_check.py with
   # someone in front of it: if 180 wins, toggle BOTH flips; if 90/270 wins the

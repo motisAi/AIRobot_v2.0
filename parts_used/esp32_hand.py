@@ -38,14 +38,19 @@ GESTURES = {
     "middle_finger": "middle", "middle": "middle",
     "middle_finger_hold": "middlehold", "raise_middle": "middlehold",
     "lower": "fist", "rest": "fist", "lower_hand": "fist",
+    "handshake": "handshake", "shake_hands": "handshake", "shake_hand": "handshake",
+    "shake": "handshake", "hand_shake": "handshake",
 }
 
 # --- arm routines (values are the firmware's COMMANDED microseconds) ---
 ARM_CH = (5, 6, 7, 8, 9)                          # wrist roll, wrist pitch, elbow, shoulder, base
 DEFAULT_ARM_HOME = (1660, 2119, 2650, 2200, 1516)  # must match the firmware's built-in home
 WRIST_UP = 750                                    # wrist pitch all the way up (toward the camera) from home
-HANDSHAKE_POSE = "pose 1660 1429 1660 1108 1426"  # roll pitch elbow shoulder base: forearm out, upper arm vertical
-PALM_SIDEWAYS = "j 5 2560"                        # wrist roll to its end: palm on its side, thumb up
+# roll pitch elbow shoulder base: upper arm vertical, forearm out, palm on its side (roll at its end)
+HANDSHAKE_POSE = "pose 2560 1429 1660 1108 1426"
+OFFER_SPEED = 9                                   # the reach to the handshake point is quicker than other moves
+OFFER_BLEND = 45                                  # % of a joint's move the next one overlaps while reaching
+NO_WAVE_AFTER_SHAKE = 20.0                        # s: a wave right after a handshake is skipped (double gesture)
 WRIST_SHAKE = "osc 6 100 700 4"                   # the shake is done by the wrist (the elbow overloads)
 STEP_TIMEOUT = 30.0                               # s without a step's done line -> stop the routine
 ARM_SPEED = 6                                     # firmware `spd` (us per 20 ms tick; wrist x1.8, shoulder x0.8)
@@ -84,6 +89,7 @@ class Hand:
         self.arm_home = tuple(arm_home) if arm_home and len(arm_home) == 5 else DEFAULT_ARM_HOME
         self._busy = False
         self._abort = False
+        self._last_handshake = 0.0
         if self._link is None and self.enabled:
             self._connect()
 
@@ -154,6 +160,8 @@ class Hand:
         logger.info("gesture: %s", cmd)
         if cmd == "hello":
             return self.wave()
+        if cmd == "handshake":
+            return self.handshake()
         if self._busy:
             logger.info("arm routine running - gesture %s skipped", cmd)
             return False
@@ -176,7 +184,9 @@ class Hand:
             with self._lock:
                 ser.reset_input_buffer()
             for cmd in steps:
-                test = _done_test(cmd)
+                no_wait = cmd.startswith("~")               # "~cmd": send and go on (runs alongside)
+                cmd = cmd.lstrip("~")
+                test = None if no_wait else _done_test(cmd)
                 with self._lock:
                     ser.write((cmd + "\n").encode())
                 if test is None:
@@ -218,14 +228,21 @@ class Hand:
     def wave(self):
         """Greeting: wrist all the way up (toward the camera), finger wave, home.
         Fingers-only wave when the arm routines are off or busy."""
+        if time.time() - self._last_handshake < NO_WAVE_AFTER_SHAKE:
+            logger.info("wave skipped: just shook hands")
+            return True                                    # nothing wrong - the handshake was the greeting
         if self._start_routine("wave", self._arm_ready() + [f"j 6 {WRIST_UP}", "hello", "home"]):
             return True
         return False if self._busy else self.send("hello")
 
     def offer_handshake(self) -> bool:
-        """Raise the hand to the handshake pose (palm sideways, hand open) and hold it."""
-        return self._start_routine("offer handshake",
-                                   self._arm_ready() + [HANDSHAKE_POSE, PALM_SIDEWAYS, "open"])
+        """Reach to the handshake point (palm sideways, hand opening on the way) and
+        hold it. Quicker and more overlapped than other moves; blend back to 30 after."""
+        ok = self._start_routine("offer handshake", self._arm_ready() + [
+            f"spd {OFFER_SPEED}", f"blend {OFFER_BLEND}", "~open", HANDSHAKE_POSE, "blend 30"])
+        if ok:
+            self._last_handshake = time.time()
+        return ok
 
     def shake_and_home(self, wait_for_offer=30.0) -> None:
         """Shake with the wrist, then go home. Runs on its own thread; first waits
@@ -234,8 +251,24 @@ class Hand:
             t0 = time.time()
             while self._busy and time.time() - t0 < wait_for_offer:
                 time.sleep(0.2)
+            self._last_handshake = time.time()
             self._start_routine("shake", [WRIST_SHAKE, "home"])
         threading.Thread(target=_go, daemon=True, name="arm-shake-wait").start()
+
+    def handshake(self, hold=4.0) -> bool:
+        """Shake hands on request: hold the open hand out, wait `hold` s for the
+        person to take it, shake, go home. (Later: wait until the camera sees their hand.)"""
+        if not self.offer_handshake():
+            return False
+
+        def _later():
+            t0 = time.time()
+            while self._busy and time.time() - t0 < 30.0:   # the offer pose moves first
+                time.sleep(0.2)
+            time.sleep(hold)
+            self.shake_and_home()
+        threading.Thread(target=_later, daemon=True, name="arm-handshake").start()
+        return True
 
     def stop_arm(self):
         """Stop a running routine after its current step (the arm keeps holding)."""

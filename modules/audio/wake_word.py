@@ -265,6 +265,7 @@ class WakeWordModule:
         # If the mic isn't ready yet (e.g. USB still settling after a reboot), don't
         # give up — the loop below re-tries _open() every second until it succeeds.
         _open()
+        self._last_audio = time.time()                  # the frozen-stream timer starts at open
 
         rec = KaldiRecognizer(self._vosk_model, TARGET_RATE)
         self.logger.info("Vosk wake-word detector active for phrases: %s", self.wake_phrases)
@@ -290,13 +291,33 @@ class WakeWordModule:
                         self._retry_delay = min(delay * 2, 60.0)
                         continue
                     self._retry_delay = 1.0
+                    self._stream_closed_event.clear()   # open again: a later pause must wait for the close
+                    self._last_audio = time.time()
                     if getattr(self, "_mic_missing_logged", False):
                         self.logger.info("Wake mic recovered")
                         self._mic_missing_logged = False
                     rec = KaldiRecognizer(self._vosk_model, TARGET_RATE)
 
+                # Frozen-stream detector: a USB mic can stop delivering data while
+                # its stream stays 'open' (2026-11-23: driver pointer stuck, no
+                # error) and then read() blocks forever. Only read what has arrived;
+                # nothing for 3 s while LISTENING -> reopen. (While paused for a
+                # conversation the stream is closed above and this never runs.)
+                try:
+                    waiting = stream.read_available()
+                except Exception:
+                    waiting = 4096                      # can't tell: plain (blocking) read
+                if waiting < 4096:
+                    if time.time() - getattr(self, "_last_audio", time.time()) > 3.0:
+                        self.logger.warning("Wake mic stalled (no audio for 3 s) — reopening")
+                        _close(); stream = None
+                        continue
+                    self.shutdown_event.wait(0.02)
+                    continue
+
                 try:
                     frame = stream.read(4096, exception_on_overflow=False)
+                    self._last_audio = time.time()
                     self._read_errs = 0
                 except Exception:
                     # Repeated read failures = the stream is wedged; reopen it.

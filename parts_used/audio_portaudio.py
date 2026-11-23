@@ -91,6 +91,11 @@ class MicStream:
     def read(self, n: int, exception_on_overflow: bool = False):
         return self._s.read(n, exception_on_overflow=exception_on_overflow)
 
+    def read_available(self) -> int:
+        """Frames waiting to be read now (0 while a frozen USB mic delivers nothing,
+        where read() would block forever)."""
+        return self._s.get_read_available()
+
     def stop_stream(self) -> None:
         self._check_owner("stop_stream")
         try:

@@ -164,6 +164,10 @@ class HardwareConfig:
     # Camera Settings
     camera_index: int = 0  # 0 for /dev/video0 (USB/UVC fallback path)
     camera_resolution: tuple = (640, 480)
+    # CSI only: a second, sharper stream delivered with every frame (Frame.hires).
+    # Faces are cut from it for recognition + the blink check, so identity reaches
+    # further; everything else keeps using camera_resolution. Empty = off.
+    camera_hires: list = field(default_factory=list)
     camera_fps: int = 30
     camera_buffer_size: int = 1
     camera_format: str = "MJPEG"
@@ -446,6 +450,9 @@ class HandConfig:
     middle_finger_on_insult: bool = True # cheeky: raise the middle finger when insulted
     arm_gestures: bool = True            # arm joins in: wrist-up greeting wave, handshake for new people
     arm_home: list = field(default_factory=lambda: [1660, 2119, 2650, 2200, 1516])  # roll pitch elbow shoulder base (= firmware home)
+    handshake_on_reach: bool = False     # shake a hand that is held out to her (camera, MediaPipe)
+    reach_min_width: float = 0.14        # held-out hand width as a share of the frame width (closeness)
+    reach_hold_s: float = 0.9            # how long the open hand must stay still
 
 
 @dataclass
