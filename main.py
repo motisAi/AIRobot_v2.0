@@ -744,11 +744,12 @@ class AIRobot:
             returning = gap > 60
             if was_armed and returning:
                 self.brain.guard_mode = False
-                self.logger.info("Master returned (gap=%.0fs) while armed — auto-disarming guard", gap)
+                who = face_data.get('name') or 'a master'
+                self.logger.info("%s returned (gap=%.0fs) while armed — auto-disarming guard", who, gap)
                 if getattr(self, 'notifier', None) and self.notifier.available:
                     threading.Thread(
                         target=self.notifier.send_message,
-                        args=("✅ Welcome home — I recognised you, guard disarmed.",),
+                        args=("✅ Welcome home — I recognised %s, guard disarmed." % who,),
                         daemon=True).start()
             # Wave + welcome only when you RE-appear (gap since last seen), never
             # every frame and never mid-conversation. Threaded: it may do a (slow)
