@@ -1029,10 +1029,28 @@ class AIRobot:
         # No per-event DB writes (detection runs continuously); deliberate
         # object learning happens via the brain's explicit learning path.
     
+    def _lips_moved_recently(self, seconds: float = 4.0) -> bool:
+        """True if a face in view moved its lips in the last few seconds, i.e.
+        the wake word came from a person in front of her, not the TV. True when
+        the check can't run (no camera / FaceMesh) or is switched off."""
+        if not getattr(behavior_config, 'speech_needs_lips', True):
+            return True
+        face = self.modules.get('face_recognition')
+        if face is None or not face.lips_available():
+            return True
+        now = time.time()
+        who = face.who_spoke(now - seconds, now, behavior_config.lip_activity_min)
+        if who is not None:
+            self.logger.info("Wake word from %s (lips %.3f)", who['name'], who['activity'])
+        return who is not None
+
     def _handle_wake_word(self, event: RobotEvent):
         """Handle wake word detection — start a multi-turn conversation session."""
         if getattr(self, 'conversation', None) and self.conversation.active:
             return  # already conversing
+        if not self._lips_moved_recently():
+            self.logger.info("Wake word ignored — no face in view moved its lips")
+            return
         brain = getattr(self, 'brain', None)
         if brain is not None and getattr(brain, 'sleeping', False):
             import random

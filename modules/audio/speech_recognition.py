@@ -180,7 +180,11 @@ class SpeechRecognitionModule:
         voiced: List[bytes] = []
         started = False
         t0 = time.time()
+        t_start = t0
         silence = 0.0
+        # (start, end) of the last sentence in time.time() seconds: the
+        # conversation checks which face moved its lips while it was spoken.
+        self.last_window = None
         # Single-thread capture: open -> read -> close all here. (A background
         # reader thread was tried and REVERTED: closing the stream cross-thread
         # crashed the process, bug_054, and abandoning a blocked reader leaked the
@@ -201,6 +205,7 @@ class SpeechRecognitionModule:
                 if not started:
                     if speech:
                         started = True
+                        t_start = time.time() - frame_ms / 1000.0
                         voiced.append(frame16)
                     elif time.time() - t0 > start_timeout:
                         return None  # user never spoke
@@ -219,6 +224,7 @@ class SpeechRecognitionModule:
 
         if not voiced:
             return None
+        self.last_window = (t_start, time.time() - silence)
         pcm = b''.join(voiced)
         # Reject near-silence: Whisper/Vosk invent phrases ("Thank you.", ".")
         # from ambient noise, which spawned endless phantom replies. Require real

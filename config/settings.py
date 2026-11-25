@@ -114,6 +114,7 @@ class ModelConfig:
     # largest face (modules/vision/liveness.py). Policy lives in SecurityConfig.
     liveness_enabled: bool = True
     liveness_fps: int = 15
+    liveness_max_faces: int = 3   # faces followed at once (blinks + lips), one FaceMesh each
 
     # Object Detection Settings (YOLO with Hailo)
     object_model: str = "yolov8n"  # Nano version for speed
@@ -376,6 +377,7 @@ class SecurityConfig:
     liveness_blink_window_s: float = 30.0   # a blink within this window = live
     liveness_decide_after_s: float = 15.0   # tracked this long with no blink = not live
     liveness_enroll_wait_s: float = 8.0     # learn_face waits this long for a blink
+    liveness_blinks_needed: int = 1         # blinks that prove a real person (kept while in view)
 
 
 @dataclass
@@ -398,6 +400,11 @@ class BehaviorConfig:
     
     # Learning Behavior
     learn_new_faces: bool = True
+    # Answer only a person she SEES talking: a sentence (and the wake word) counts
+    # only if a face in view moved its lips while it was said, and that face is
+    # the speaker. Off = answer any voice. No camera/FaceMesh = never blocks.
+    speech_needs_lips: bool = True
+    lip_activity_min: float = 0.08      # mouth-opening spread that counts as talking
     learn_new_objects: bool = True
     remember_conversations: bool = True
     max_memories: int = 1000

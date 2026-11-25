@@ -205,6 +205,8 @@ class ConversationManager:
             while self.robot.running and not self._stop.is_set():
                 text = speech.capture_utterance(first_wait or cfg.idle_timeout,
                                                 cfg.end_silence, cfg.max_utterance)
+                if text:
+                    text = self._from_visible_speaker(text, speech)
 
                 if not text and hasattr(speech, 'mic_available') and not speech.mic_available():
                     self.logger.error("Command mic lost mid-conversation — ending quietly")
@@ -1083,6 +1085,41 @@ class ConversationManager:
         if getattr(hand_config, 'wave_on_goodbye', True):
             self._gesture('wave')
         self._speak(self.cfg.farewell.format(name=self._name_suffix()))
+
+    def _from_visible_speaker(self, text: str, speech) -> Optional[str]:
+        """Accept a sentence only if a face in view moved its lips while it was
+        spoken (not the TV, not someone out of sight), and make that person the
+        speaker for it. None = ignore it. Accepted unchecked when the check
+        can't run (no camera / FaceMesh) or is switched off."""
+        if not getattr(behavior_config, 'speech_needs_lips', True):
+            return text
+        face = self.robot.modules.get('face_recognition')
+        win = getattr(speech, 'last_window', None)
+        if face is None or win is None or not face.lips_available():
+            return text
+        who = face.who_spoke(win[0], win[1], behavior_config.lip_activity_min)
+        if who is None:
+            levels = [round(r['activity'], 3) for r in face.liveness.lip_report(*win)]
+            self.logger.info("IGNORED (no face in view moved its lips, %.1fs, lips %s): %s",
+                             win[1] - win[0], levels, text)
+            return None
+        self.logger.info("Speaker: %s (lips %.3f, other faces %s, live=%s)",
+                         who['name'], who['activity'], who['others'], who['live'])
+        self._set_speaker(who)
+        return text
+
+    def _set_speaker(self, who: dict):
+        """The face that talked is who this sentence is from: its name, memory
+        and rights (a master's only once that face has blinked)."""
+        brain = self.robot.brain
+        confirmed = who['id'] != 'unknown' and who['live'] is True
+        brain.authenticated = confirmed
+        brain.master_mode = confirmed and bool(who['is_master'])
+        brain.current_user = who['id'] if confirmed else None
+        brain.current_user_name = who['name'] if confirmed else None
+        engine = getattr(self.robot, 'ai_engine', None)
+        if engine is not None:
+            engine._current_user = brain.current_user
 
     def _is_master(self) -> bool:
         """True if the present speaker may run privileged/physical controls."""

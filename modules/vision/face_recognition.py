@@ -15,6 +15,7 @@ import time
 import json
 import pickle
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass
@@ -233,6 +234,8 @@ class FaceRecognitionModule:
         # Liveness (anti-photo) monitor — created in start(); None = unavailable.
         self.liveness = None
         self.last_learn_reason = ''   # '' | 'not_live' | 'no_samples' | 'no_embeddings'
+        # (time, recognised faces) of recent processed frames (~15 s at ~2.5 fps)
+        self._face_history = deque(maxlen=40)
 
     def _init_hailo_engine(self) -> bool:
         """Load SCRFD + ArcFace onto the shared NPU. False -> use dlib."""
@@ -277,8 +280,9 @@ class FaceRecognitionModule:
         self.camera_manager.subscribe("face_recognition", self._on_shared_frame)
         self.logger.info("Face recognition subscribed to shared camera")
 
-        # Liveness monitor: FaceMesh blink check on the biggest face, in its own
-        # thread at ~15 fps (we only look every Nth frame — too slow for blinks).
+        # Liveness monitor: FaceMesh blinks + lip movement on the faces in view,
+        # in its own thread at ~15 fps (we only look every Nth frame — too slow
+        # for blinks).
         if getattr(model_config, 'liveness_enabled', True):
             try:
                 from modules.vision.liveness import LivenessMonitor
@@ -287,6 +291,8 @@ class FaceRecognitionModule:
                     fps=getattr(model_config, 'liveness_fps', 15),
                     blink_window_s=getattr(security_config, 'liveness_blink_window_s', 20.0),
                     decide_after_s=getattr(security_config, 'liveness_decide_after_s', 12.0),
+                    max_faces=getattr(model_config, 'liveness_max_faces', 3),
+                    blinks_needed=getattr(security_config, 'liveness_blinks_needed', 1),
                     logger=logging.getLogger("Liveness"))
                 self.liveness = mon if mon.start() else None
             except Exception as exc:
@@ -411,11 +417,10 @@ class FaceRecognitionModule:
                 self.processing = False
                 return
 
-            # Seed the liveness monitor with the biggest face so its FaceMesh
-            # crop follows the person between our (every Nth frame) detections.
+            # Seed the liveness monitor with every face so its FaceMesh crops
+            # follow each person between our (every Nth frame) detections.
             if self.liveness is not None:
-                big = max(faces, key=lambda f: f['area'][2] * f['area'][3])
-                self.liveness.set_face_box(big['area'])
+                self.liveness.set_face_boxes([f['area'] for f in faces])
 
             # Recognize faces
             recognized_faces = []
@@ -507,6 +512,11 @@ class FaceRecognitionModule:
             # Update results
             self.face_locations = [f['location'] for f in recognized_faces]
             self.face_names = [f['name'] for f in recognized_faces]
+            # Who was where, for the last ~15 s: who_spoke() maps the face whose
+            # lips moved back to a person.
+            for f in recognized_faces:
+                f['is_master'] = self._is_master(f['id']) if f['id'] != 'unknown' else False
+            self._face_history.append((time.time(), recognized_faces))
             self.processed_frame = self._draw_faces(frame.copy(), recognized_faces)
             
         except Exception as e:
@@ -944,8 +954,41 @@ class FaceRecognitionModule:
         """
         if person_id in self.known_faces:
             return self.known_faces[person_id].is_master
-        
+
         return False
+
+    def lips_available(self) -> bool:
+        """True when the lip-movement check can run (camera + FaceMesh monitor)."""
+        return self.liveness is not None and self.liveness.running
+
+    def who_spoke(self, t0: float, t1: float, min_activity: float) -> Optional[Dict]:
+        """The person whose lips moved most while someone spoke during [t0, t1]
+        (time.time() seconds), or None when no face in view moved its lips.
+
+        Returns {'id', 'name', 'is_master', 'live', 'activity', 'others'}: the
+        face is matched to the nearest face recognised around that time
+        ('unknown' when none or not recognised); 'others' = the lip activity of
+        the other faces (for the log).
+        """
+        if not self.lips_available():
+            return None
+        from modules.vision.liveness import same_face
+        rep = self.liveness.lip_report(t0, t1)
+        if not rep or rep[0]['activity'] < min_activity:
+            return None
+        top = rep[0]
+        who = {'id': 'unknown', 'name': 'Unknown', 'is_master': False}
+        box = top.get('box')
+        if box is not None:
+            near = [f for t, faces in tuple(self._face_history) if t0 - 3.0 <= t <= t1 + 3.0
+                    for f in faces]
+            for f in reversed(near):                 # newest first
+                if same_face(box, f['location']):
+                    who = {'id': f['id'], 'name': f['name'], 'is_master': f.get('is_master', False)}
+                    break
+        who.update(live=top['live'], activity=round(top['activity'], 3),
+                   others=[round(r['activity'], 3) for r in rep[1:]])
+        return who
     
     def _update_face_tracking(self, person_id: str, location: Tuple[int, int, int, int]):
         """
