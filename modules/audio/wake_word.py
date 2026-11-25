@@ -366,12 +366,17 @@ class WakeWordModule:
         finally:
             _close()
 
+    # Other words the grammar may pick for whatever comes before "stella". With
+    # only "hey" on offer, "hi stella", "okay stella" and a breath + "stella" all
+    # came out as "hey stella" and woke her (measured).
+    _GRAMMAR_FILLERS = ["stella", "hi", "hello", "okay", "oh", "uh", "um", "a", "the"]
+
     def _new_recognizer(self, rate: int = 16000):
         """A fresh Vosk recogniser: grammar-limited to the wake phrases, or free text."""
         if not self.use_grammar:
             return KaldiRecognizer(self._vosk_model, rate)
         rec = KaldiRecognizer(self._vosk_model, rate,
-                              _json.dumps(self.wake_phrases + ["[unk]"]))
+                              _json.dumps(self.wake_phrases + self._GRAMMAR_FILLERS + ["[unk]"]))
         rec.SetWords(True)                       # per-word confidence + timing
         return rec
 
@@ -384,9 +389,10 @@ class WakeWordModule:
                 self.logger.info("wake heard: %r", text[:80])
             return bool(text) and self._matches_wake(text)
         words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
-        if not words:
-            return False                         # ordinary speech -> only "[unk]"
-        heard = [(w["word"], round(float(w.get("conf", 0.0)), 2)) for w in words]
+        wake_words = {x for p in self.wake_phrases for x in p.split()}
+        if not any(w["word"] in wake_words for w in words):
+            return False                         # ordinary speech -> "[unk]" / fillers
+        heard = ["%s %.2f-%.2fs" % (w["word"], w.get("start", 0.0), w.get("end", 0.0)) for w in words]
         for phrase in self.wake_phrases:
             target = phrase.split()
             for i in range(len(words) - len(target) + 1):
