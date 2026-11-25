@@ -330,7 +330,7 @@ class WebDashboard:
             try:
                 from parts_used import wifi_adapter as wifi
                 return jsonify({"online": wifi.is_online(),
-                                "helper": wifi.helper_installed(),
+                                "helper": wifi.available(),
                                 "ssids": wifi.scan()})
             except Exception as exc:
                 return jsonify({"error": str(exc), "ssids": []}), 500

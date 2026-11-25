@@ -86,6 +86,11 @@ class WakeWordModule:
         # 5-char prefix ("stell"), not 4 ("stel"): a 4-char prefix + loose fuzzy
         # matched common TV speech like "ella" and woke her to no one.
         self._wake_prefix = kw[:5] if len(kw) >= 5 else kw
+        # Grammar mode: Vosk may only answer with a wake phrase or "[unk]", so a
+        # "hey stella" that free transcription garbles ("hey taylor", "they still
+        # look") is still caught, while ordinary speech maps to "[unk]".
+        self.use_grammar = bool(getattr(model_config, "wake_word_grammar", True))
+        self.min_conf = float(getattr(model_config, "wake_word_min_conf", 0.6))
         self.detector_mode = self._select_mode()
         self.porcupine = None
         self._vosk_model = None
@@ -267,8 +272,9 @@ class WakeWordModule:
         _open()
         self._last_audio = time.time()                  # the frozen-stream timer starts at open
 
-        rec = KaldiRecognizer(self._vosk_model, TARGET_RATE)
-        self.logger.info("Vosk wake-word detector active for phrases: %s", self.wake_phrases)
+        rec = self._new_recognizer(TARGET_RATE)
+        self.logger.info("Vosk wake-word detector active for phrases: %s (%s)", self.wake_phrases,
+                         "grammar, min conf %.2f" % self.min_conf if self.use_grammar else "free text")
 
         try:
             while not self.shutdown_event.is_set():
@@ -296,7 +302,7 @@ class WakeWordModule:
                     if getattr(self, "_mic_missing_logged", False):
                         self.logger.info("Wake mic recovered")
                         self._mic_missing_logged = False
-                    rec = KaldiRecognizer(self._vosk_model, TARGET_RATE)
+                    rec = self._new_recognizer(TARGET_RATE)
 
                 # Frozen-stream detector: a USB mic can stop delivering data while
                 # its stream stays 'open' (2026-11-23: driver pointer stuck, no
@@ -350,19 +356,50 @@ class WakeWordModule:
                 # Match ONLY on FINAL results, never partials: partials are
                 # unstable and fired constant false wakes on TV/ambient speech.
                 if rec.AcceptWaveform(frame):
-                    text = _json.loads(rec.Result()).get("text", "")
-                    if text:
-                        # visibility: what the wake mic actually hears
-                        self.logger.info("wake heard: %r", text[:80])
-                        if self._matches_wake(text):
-                            self._emit_detection(confidence=0.9, method="vosk")
-                            rec = KaldiRecognizer(self._vosk_model, TARGET_RATE)  # reset
-                            time.sleep(1.2)
+                    if self._result_wakes(_json.loads(rec.Result())):
+                        self._emit_detection(confidence=0.9, method="vosk")
+                        rec = self._new_recognizer(TARGET_RATE)  # reset
+                        time.sleep(1.2)
                 else:
                     # drain partials so the recognizer streams, but do not match them
                     rec.PartialResult()
         finally:
             _close()
+
+    def _new_recognizer(self, rate: int = 16000):
+        """A fresh Vosk recogniser: grammar-limited to the wake phrases, or free text."""
+        if not self.use_grammar:
+            return KaldiRecognizer(self._vosk_model, rate)
+        rec = KaldiRecognizer(self._vosk_model, rate,
+                              _json.dumps(self.wake_phrases + ["[unk]"]))
+        rec.SetWords(True)                       # per-word confidence + timing
+        return rec
+
+    def _result_wakes(self, res: dict) -> bool:
+        """Log what the wake mic heard; True if it is a wake phrase."""
+        if not self.use_grammar:
+            text = res.get("text", "")
+            if text:
+                # visibility: what the wake mic actually hears
+                self.logger.info("wake heard: %r", text[:80])
+            return bool(text) and self._matches_wake(text)
+        words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
+        if not words:
+            return False                         # ordinary speech -> only "[unk]"
+        heard = [(w["word"], round(float(w.get("conf", 0.0)), 2)) for w in words]
+        for phrase in self.wake_phrases:
+            target = phrase.split()
+            for i in range(len(words) - len(target) + 1):
+                seg = words[i:i + len(target)]
+                # the phrase's words, in order, each sure enough, and said
+                # together (no other speech between "hey" and "stella")
+                if ([w["word"] for w in seg] == target
+                        and min(float(w.get("conf", 0.0)) for w in seg) >= self.min_conf
+                        and all(b["start"] - a["end"] <= 0.6 for a, b in zip(seg, seg[1:]))):
+                    self.logger.info("wake heard: %s -> wake", heard)
+                    return True
+        self.logger.info("wake heard: %s -> no wake", heard)
+        return False
 
     # Vosk's small EN model mis-renders "stella" wildly. These are the tokens it
     # actually produces for it (measured), plus near-spellings. Kept off the most

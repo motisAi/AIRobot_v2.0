@@ -157,8 +157,13 @@ class ModelConfig:
     #   energy    -> loudness trigger (no signup, but not word-specific)
     wake_word_engine: str = "auto"
     vosk_model_path: str = str(PROJECT_ROOT / "data" / "models" / "vosk-small-en")
-    # Phrases that count as the wake word (Vosk). Fuzzy 'stel*' also matches.
-    wake_word_phrases: list = field(default_factory=lambda: ["stella", "hey stella"])
+    # Phrases that count as the wake word (Vosk). Free-text mode also accepts
+    # fuzzy 'stel*' spellings; grammar mode needs the exact phrase.
+    wake_word_phrases: list = field(default_factory=lambda: ["hey stella"])
+    # Grammar mode: Vosk only chooses between the phrases and "unknown" (catches
+    # "hey stella" in voices that free text garbles). False = free-text matching.
+    wake_word_grammar: bool = True
+    wake_word_min_conf: float = 0.6     # grammar mode: each wake word at least this sure
     
     # Voice Identification
     voice_embedding_size: int = 512
@@ -571,6 +576,16 @@ class ConversationConfig:
     end_silence: float = 1.2          # seconds of silence that ends one utterance
     max_utterance: float = 12.0       # hard cap on a single utterance (seconds)
     greeting: str = "How can I help you{name}?"
+    # On-sight welcome: "Welcome back, <name>." + one of these, then she listens
+    # `greet_listen` seconds for a command (no wake word) and ends quietly.
+    greet_offers: list = field(default_factory=lambda: [
+        "Can I help you with anything?",
+        "Is there anything I can do for you?",
+        "Do you need anything from me?",
+        "What can I do for you?",
+        "Anything I can help you with?",
+    ])
+    greet_listen: float = 8.0
     wrap_up_prompt: str = "Can I do anything else for you{name}?"
     farewell: str = "See you later{name}!"
     end_phrases: list = field(default_factory=lambda: [

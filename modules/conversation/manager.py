@@ -41,16 +41,19 @@ class ConversationManager:
     def active(self) -> bool:
         return self._active
 
-    def start_session(self, opener: str = None):
+    def start_session(self, opener: str = None, on_sight: bool = False):
         """Begin a conversation (wake word, or a proactive on-sight greeting).
 
         opener: if given, Stella speaks this line instead of the generic
         greeting -- used for emotion-aware openers ("You look happy, what's up?").
+        on_sight: an on-sight welcome -- she listens only `greet_listen` seconds
+        for a reply (no wake word needed) and ends quietly if nobody answers.
         """
         if self._active:
             return
         self._active = True
         self._opener = opener
+        self._on_sight = on_sight
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="conversation", daemon=True)
         self._thread.start()
@@ -188,6 +191,10 @@ class ConversationManager:
             # name twice in a row. (No wave here; the wave happens on sight.)
             opener = getattr(self, "_opener", None)
             self._opener = None
+            # On-sight welcome: wait only a short while for the first reply, then
+            # end quietly (no "anything else?" / goodbye to someone walking past).
+            first_wait = cfg.greet_listen if getattr(self, "_on_sight", False) else None
+            self._on_sight = False
             recent_onsight = time.time() - getattr(brain, "_last_onsight_greet", 0.0) < 45
             if opener:
                 self._speak(opener)
@@ -196,11 +203,16 @@ class ConversationManager:
 
             wrapped = False
             while self.robot.running and not self._stop.is_set():
-                text = speech.capture_utterance(cfg.idle_timeout, cfg.end_silence, cfg.max_utterance)
+                text = speech.capture_utterance(first_wait or cfg.idle_timeout,
+                                                cfg.end_silence, cfg.max_utterance)
 
                 if not text and hasattr(speech, 'mic_available') and not speech.mic_available():
                     self.logger.error("Command mic lost mid-conversation — ending quietly")
                     break
+                if not text and first_wait:
+                    self.logger.info("No reply within %.0f s of the greeting — ending quietly", first_wait)
+                    break
+                first_wait = None   # answered: from here on a normal conversation
                 if not text:
                     # Silence. First time -> wrap-up prompt; second time -> leave.
                     if not wrapped:
@@ -424,12 +436,14 @@ class ConversationManager:
         if self._maybe_face(text):
             return
 
-        # Vision requests ("what am I holding?", "what colour is this?").
-        if self._maybe_vision(text):
+        # WiFi / connectivity requests handled locally (QR connect, scan, status).
+        # Before vision: "look at the camera and connect to the WiFi" is a WiFi
+        # request, not a "what do you see" question.
+        if self._maybe_wifi(text):
             return
 
-        # WiFi / connectivity requests handled locally (scan, status).
-        if self._maybe_wifi(text):
+        # Vision requests ("what am I holding?", "what colour is this?").
+        if self._maybe_vision(text):
             return
 
         # Fast, accurate local answers for time/date (no LLM/web needed).
@@ -892,7 +906,11 @@ class ConversationManager:
                                 "google", "find out", "tell me about", " about ",
                                 "what is", "who is", "who was", "how do", "how to")):
             return False
-        conn_words = ("internet", "wifi", "wi-fi", "network", "online")
+        # Offline (Vosk) speech writes "WiFi" as "why far" / "wife i" / "hi fi"
+        # (measured); "network" and "QR code" come through clean.
+        conn_words = ("internet", "wifi", "wi-fi", "wi fi", "why fi", "why far",
+                      "wife i", "hi fi", "network", "online", "hotspot", "hot spot",
+                      "qr code", "q r code")
         if not any(k in t for k in conn_words):
             return False
         try:
@@ -901,17 +919,20 @@ class ConversationManager:
             return False
 
         connect_intent = any(k in t for k in ("connect", "reconnect", "join",
-                             "set up wifi", "setup wifi", "add network", "qr",
-                             "scan the code", "scan a code"))
+                             "set up", "setup", "add network", "qr", "q r",
+                             "the code", "camera", "look at"))
         scan_intent = any(k in t for k in ("scan", "search", "find", "list",
                           "available", "networks", "what networks"))
         if connect_intent or scan_intent:
-            if not wifi.helper_installed():
-                self._speak("I can't manage Wi-Fi yet — the Wi-Fi helper hasn't been "
-                            "set up on me.")
+            if not wifi.available():
+                self._speak("I can't manage Wi-Fi right now — I can't reach my Wi-Fi radio.")
                 return True
             if connect_intent:
-                self._wifi_connect_flow()
+                # Changing her network is a master-only action (works offline:
+                # the face check runs on her own chip).
+                if not self._is_master():
+                    return self._deny_master()
+                self._wifi_connect_flow(text)
                 return True
             nets = wifi.scan()
             if not nets:
@@ -926,8 +947,8 @@ class ConversationManager:
                                 "down", "have")):
             online = wifi.is_online()
             self._speak("Yes, I'm connected to the internet." if online else
-                        "No, I've lost internet. You can reconnect me from the "
-                        "dashboard WiFi panel.")
+                        "No, I've lost internet. Ask me to connect to the network "
+                        "and show me a Wi-Fi QR code.")
             return True
         return False
 
@@ -1071,7 +1092,7 @@ class ConversationManager:
                     or getattr(self.robot, "_remote_master", False))
 
     def _deny_master(self) -> bool:
-        self._speak("Sorry, only Moti can do that.")
+        self._speak("Sorry, only my masters can do that.")
         return True
 
     def _maybe_mirror(self, text: str) -> bool:
@@ -1263,40 +1284,42 @@ class ConversationManager:
             self._speak("Okay, I won't play it.")
         return True
 
-    def _wifi_connect_flow(self):
-        """Guided Wi-Fi onboarding: QR via camera (reliable, works offline) or
-        voice spelling. No screen/keyboard needed."""
+    def _wifi_connect_flow(self, request: str = ""):
+        """Join a Wi-Fi network from a QR code shown to the camera (works fully
+        offline), or -- if the request mentions spelling -- from a spelled name
+        and password. Spoken step by step; no screen/keyboard needed."""
         from parts_used import wifi_adapter as wifi
         from modules.audio.spell_parser import spell_out
-        speech = self.robot.modules.get('speech_recognition')
-        cfg = self.cfg
-        self._speak("Okay. Show a Wi-Fi QR code from your phone to my camera, or say "
-                    "'spell it' to give me the name and password letter by letter.")
-        ans = (speech.capture_utterance(cfg.idle_timeout, cfg.end_silence,
-                                        cfg.max_utterance) if speech else None) or ""
-        if any(k in ans.lower() for k in ("spell", "letter", "say it", "voice", "tell you", "type")):
+        if any(k in request.lower() for k in ("spell", "letter")):
             ssid = self._spell_dialog("network name")
             if not ssid:
                 self._speak("No problem, we can set up Wi-Fi later.")
                 return
-            pw = self._spell_dialog("password")
-            self._speak(f"Connecting to {spell_out(ssid)}. One moment.")
-            ok = wifi.connect(ssid, pw or "")
-            self._speak("Connected to the internet!" if ok else
-                        "I couldn't connect — the name or password may be off. We can try again.")
-            return
-        # Default path: read a Wi-Fi QR through the camera.
-        self._speak("Hold the Wi-Fi QR code up to my camera now — I'll look for a few seconds.")
-        res = wifi.read_wifi_qr(getattr(self.robot, 'camera_manager', None), timeout=25.0)
-        if not res:
-            self._speak("I couldn't read a Wi-Fi QR code. You can try again, or say "
-                        "'connect to Wi-Fi' and then 'spell it'.")
-            return
-        ssid, pw = res
-        self._speak(f"I read the network {spell_out(ssid)}. Connecting now.")
-        ok = wifi.connect(ssid, pw or "")
-        self._speak("Connected to the internet!" if ok else
-                    "I read the code but couldn't connect — the password may be wrong.")
+            pw = self._spell_dialog("password") or ""
+            said = spell_out(ssid)
+        else:
+            cam = getattr(self.robot, 'camera_manager', None)
+            self._speak("Okay. Hold the Wi-Fi QR code up to my camera.")
+            res = wifi.read_wifi_qr(cam, timeout=15.0)
+            if not res:
+                self._speak("I don't see it yet. Hold it a little closer, facing me.")
+                res = wifi.read_wifi_qr(cam, timeout=15.0)
+            if not res:
+                self._speak("I couldn't read a Wi-Fi QR code. You can ask me again, or ask "
+                            "me to connect to the network and spell it.")
+                return
+            ssid, pw = res
+            said = ssid
+        self._speak(f"Got it: {said}. Connecting now, this can take half a minute.")
+        result = wifi.join(ssid, pw)
+        self.logger.info("Wi-Fi connect to %r: %s", ssid, result)
+        self._speak({
+            "online": f"Done. I'm connected to {said}, and the internet works.",
+            "no_internet": f"I joined {said}, but there's no internet on it.",
+            "bad_password": "That password can't be right for Wi-Fi, so I didn't try it.",
+            "unavailable": "I can't change my Wi-Fi network right now.",
+        }.get(result, f"I couldn't join {said}. The password may be wrong, or it's out of "
+                      f"range. I'm back on my old network."))
 
     def _spell_collect(self, what: str, max_rounds: int = 14):
         """Gather a spelled string one chunk at a time. Returns the string, or

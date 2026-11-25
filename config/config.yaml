@@ -77,6 +77,15 @@ conversation:
   end_silence: 1.2          # seconds of silence that ends one spoken sentence
   max_utterance: 12.0       # max length of a single spoken sentence (seconds)
   greeting: "How can I help you{name}?"
+  # On-sight welcome: "Welcome back, <name>." + a random offer below, then she
+  # listens greet_listen seconds for a command (no wake word) and ends quietly.
+  greet_offers:
+    - "Can I help you with anything?"
+    - "Is there anything I can do for you?"
+    - "Do you need anything from me?"
+    - "What can I do for you?"
+    - "Anything I can help you with?"
+  greet_listen: 8.0
   wrap_up_prompt: "Can I do anything else for you{name}?"
   farewell: "See you later{name}!"
   # Saying any of these ends the conversation:
@@ -316,7 +325,11 @@ model:
   #   vosk   = free, offline, detects the actual word "stella" (recommended)
   #   energy = loudness trigger (works with zero setup, not word-specific)
   wake_word_engine: "auto"
-  wake_word_phrases: ["stella", "hey stella"]
+  wake_word_phrases: ["hey stella"]   # both words; "Stella" alone does not wake her
+  # Grammar mode: Vosk only chooses between "hey stella" and "unknown", which
+  # catches it in voices the free transcription garbles. false = free-text matching.
+  wake_word_grammar: true
+  wake_word_min_conf: 0.6   # each wake word must be at least this sure (0-1)
 
 # ------------------------------------------------------------------ system
 system:

@@ -17,6 +17,7 @@ from typing import Dict, Any, Optional
 import json
 import os
 import psutil
+import random
 import threading
 
 # Add project root to path
@@ -848,9 +849,14 @@ class AIRobot:
             opener = self._emotion_opener(name)
             conv = getattr(self, 'conversation', None)
             self.brain._last_onsight_greet = time.time()
-            if opener and conv is not None and not conv.active:
-                # She speaks the mood-aware opener AND then listens for a reply.
-                conv.start_session(opener=opener)
+            if conv is not None and not conv.active:
+                if not opener:
+                    hello = (("Welcome home, %s — guard is off." % name)
+                             if was_armed else ("Welcome back, %s." % name))
+                    opener = "%s %s" % (hello, random.choice(conv.cfg.greet_offers))
+                # She speaks the opener, then listens a few seconds for a command
+                # without the wake word (silence ends it quietly).
+                conv.start_session(opener=opener, on_sight=True)
             else:
                 self._announce(("Welcome home, %s — guard is off." % name)
                                if was_armed else ("Welcome back, %s." % name))
@@ -1329,15 +1335,17 @@ class AIRobot:
         self.logger.info("✓ Gaze feed started (screen face + LCD eyes follow the primary face)")
 
     def _network_monitor_loop(self):
-        """Announce (once) when the internet connection is lost, and point the
-        user at the dashboard WiFi panel to reconnect."""
+        """Announce (once) when the internet connection is lost, and tell the
+        user how to connect her to another network (WiFi QR code)."""
         try:
             from parts_used import wifi_adapter as wifi
         except Exception:
             return
         # Start from REALITY: booting offline is a state, not a 'loss' to announce.
         was_online = wifi.is_online()
-        announced_offline_boot = False
+        # The "booted offline" notice is for a boot without internet only; a later
+        # loss gets its own message (both used to fire, seconds apart).
+        announced_offline_boot = was_online
         if not was_online:
             self.logger.info("Network monitor: starting OFFLINE — will announce offline mode once")
         last_said = 0.0
@@ -1362,15 +1370,18 @@ class AIRobot:
                 if not busy:
                     self._announce("Heads up — I do not have an internet connection right now, "
                                    "so I am running in offline mode. I can still talk, listen and "
-                                   "recognise you. You can reconnect me from the dashboard WiFi panel.")
+                                   "recognise you. To connect me, wake me up, ask me to connect "
+                                   "to the network, and show me its Wi-Fi QR code.")
             # Debounce: ~2 consecutive misses => really offline (avoids a blip).
             if was_online and misses >= 2:
                 was_online = False
                 self.logger.warning("Internet connection LOST")
                 if not busy and time.time() - last_said > 1800:
                     last_said = time.time()
-                    self._announce("I've lost my internet connection. You can "
-                                   "reconnect me from the dashboard WiFi panel.")
+                    # (never say the wake phrase here: her own voice would wake her)
+                    self._announce("I've lost my internet connection. To connect me to "
+                                   "another network, wake me up, ask me to connect to the "
+                                   "network, and show me its Wi-Fi QR code.")
             elif (not was_online) and online:
                 was_online = True
                 self.logger.info("Internet connection RESTORED")

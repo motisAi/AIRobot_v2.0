@@ -1,21 +1,25 @@
 """WiFi assistant helpers.
 
-The Pi is WiFi-only and wpa_cli needs root, so the privileged bits go through a
-small, sudoers-allowed helper script (see deploy/wifi-helper.sh). Connecting is
-ADDITIVE (keeps the current network) to avoid locking a WiFi-only Pi out.
+Talks to wpa_supplicant over its control socket (/run/wpa_supplicant/<iface>,
+group netdev, which the service user is in): no sudo, and the password never
+appears on a command line. Joining a network is a TRY: if it fails she returns
+to her previous networks, so a wrong password can't lock out a WiFi-only Pi.
+Runtime only -- after a reboot she uses the networks saved in netplan.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import socket
-import subprocess
-from typing import List
+import threading
+import time
+from typing import List, Optional
 
 logger = logging.getLogger("WiFi")
 
-HELPER = "/usr/local/bin/stella-wifi-helper.sh"
+WPA_RUN = "/run/wpa_supplicant"
 
 
 def is_online(timeout: float = 3.0) -> bool:
@@ -31,28 +35,71 @@ def is_online(timeout: float = 3.0) -> bool:
     return False
 
 
-def helper_installed() -> bool:
-    return os.path.exists(HELPER)
+def wifi_iface() -> Optional[str]:
+    """The built-in radio's name. It comes up as wlan0 OR wlan1 (rename race,
+    bug_052), so take the wlan* that has a wpa_supplicant control socket. The
+    USB dongle (wlx..., the RobotNet access point) is never used."""
+    try:
+        names = sorted(os.listdir(WPA_RUN))
+    except OSError:
+        return None
+    for name in names:
+        if name.startswith("wlan") and os.path.exists("/sys/class/net/" + name):
+            return name
+    return None
 
 
-def _run(args: List[str], timeout: float = 25.0) -> subprocess.CompletedProcess:
-    return subprocess.run(["sudo", "-n", HELPER, *args],
-                          capture_output=True, text=True, timeout=timeout)
+def available() -> bool:
+    return wifi_iface() is not None
+
+
+class _Wpa:
+    """Minimal wpa_supplicant control-socket client (what wpa_cli does)."""
+
+    def __init__(self, iface: str, timeout: float = 5.0):
+        self.local = "/tmp/stella_wpa_%d_%d" % (os.getpid(), threading.get_ident())
+        try:
+            os.unlink(self.local)
+        except FileNotFoundError:
+            pass
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.bind(self.local)
+        self.sock.settimeout(timeout)
+        self.sock.connect(os.path.join(WPA_RUN, iface))
+
+    def cmd(self, text: str) -> str:
+        self.sock.send(text.encode())
+        return self.sock.recv(16384).decode(errors="replace").strip()
+
+    def status(self) -> dict:
+        return dict(line.split("=", 1) for line in self.cmd("STATUS").splitlines() if "=" in line)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.sock.close()
+        try:
+            os.unlink(self.local)
+        except OSError:
+            pass
 
 
 def scan() -> List[str]:
-    """Return nearby WiFi SSIDs (best-effort). Empty if the helper isn't set up."""
-    if not helper_installed():
-        logger.info("WiFi helper not installed (run deploy/install-wifi-helper.sh)")
+    """Return nearby WiFi SSIDs (best-effort). Empty if WiFi can't be managed."""
+    iface = wifi_iface()
+    if not iface:
+        logger.info("No managed WiFi interface found")
         return []
     try:
-        r = _run(["scan"])
-        if r.returncode != 0:
-            logger.warning("wifi scan failed: %s", (r.stderr or "").strip()[:120])
-            return []
+        with _Wpa(iface) as w:
+            w.cmd("SCAN")
+            time.sleep(3)
+            lines = w.cmd("SCAN_RESULTS").splitlines()[1:]
         seen, out = set(), []
-        for line in r.stdout.splitlines():
-            s = line.strip()
+        for line in lines:                       # bssid / freq / signal / flags / ssid
+            parts = line.split("\t")
+            s = parts[4].strip() if len(parts) >= 5 else ""
             if s and s not in seen:
                 seen.add(s)
                 out.append(s)
@@ -99,46 +146,116 @@ def parse_wifi_qr(data: str):
     return (ssid, pw) if ssid else None
 
 
+def _qr_decoder():
+    """WeChat's detector (OpenCV contrib) finds small/blurred codes better and
+    faster (~15 ms) than the plain QRCodeDetector, which is the fallback."""
+    import cv2
+    try:
+        wechat = cv2.wechat_qrcode_WeChatQRCode()
+        return lambda img: list(wechat.detectAndDecode(img)[0])
+    except Exception:
+        plain = cv2.QRCodeDetector()
+        return lambda img: [plain.detectAndDecode(img)[0]]
+
+
 def read_wifi_qr(camera_manager, timeout: float = 25.0):
     """Watch the camera for a Wi-Fi QR code and return (ssid, password).
 
     Works fully offline (no internet needed) — ideal for onboarding when Wi-Fi
-    is down. Returns None if nothing is decoded within *timeout* seconds.
+    is down. Every 3rd try uses the high-res frame (a code held further away).
+    Returns None if nothing is decoded within *timeout* seconds.
     """
     try:
-        import cv2
-        import time as _t
+        decode = _qr_decoder()
     except Exception:
         return None
-    detector = cv2.QRCodeDetector()
-    end = _t.time() + timeout
-    while _t.time() < end:
+    end = time.time() + timeout
+    n = 0
+    while time.time() < end:
         f = camera_manager.get_latest_frame() if camera_manager else None
-        img = getattr(f, 'image', None)
+        n += 1
+        img = getattr(f, 'hires', None) if n % 3 == 0 else None
+        if img is None:
+            img = getattr(f, 'image', None)
         if img is not None:
             try:
-                data, _pts, _ = detector.detectAndDecode(img)
+                found = decode(img)
             except Exception:
-                data = ''
-            if data and data.upper().startswith('WIFI:'):
-                res = parse_wifi_qr(data)
+                found = []
+            for data in found:
+                res = parse_wifi_qr(data) if data else None
                 if res:
+                    logger.info("Wi-Fi QR read: network %r", res[0])   # never the password
                     return res
-        _t.sleep(0.15)
+        time.sleep(0.15)
     return None
 
 
-def connect(ssid: str, password: str = "") -> bool:
-    """Add + enable a WiFi network (additive). Returns True on success."""
-    if not ssid or not helper_installed():
-        return False
+def _psk(ssid: str, password: str) -> Optional[str]:
+    """WPA passphrase -> the 64-hex PSK wpa_supplicant stores (no quoting
+    problems with any character). None if it can't be a WPA password."""
+    if len(password) == 64 and all(c in "0123456789abcdefABCDEF" for c in password):
+        return password.lower()                  # already a raw PSK
+    if not 8 <= len(password) <= 63:
+        return None
+    return hashlib.pbkdf2_hmac("sha1", password.encode(), ssid.encode(), 4096, 32).hex()
+
+
+def _forget(w: _Wpa, nid: str) -> None:
+    """Drop the network we just tried and go back to the saved ones."""
+    w.cmd("REMOVE_NETWORK " + nid)
+    w.cmd("ENABLE_NETWORK all")
+    w.cmd("REASSOCIATE")
+
+
+def join(ssid: str, password: str = "", wait: float = 25.0) -> str:
+    """Switch to *ssid* now and check the internet. Returns 'online',
+    'no_internet', 'failed' (back on the previous network), 'bad_password'
+    (not a valid WPA password) or 'unavailable'."""
+    iface = wifi_iface()
+    if not ssid or not iface:
+        return "unavailable"
+    psk = _psk(ssid, password) if password else None
+    if password and psk is None:
+        return "bad_password"
     try:
-        r = _run(["add", ssid, password or ""])
-        ok = r.returncode == 0 and "OK" in (r.stdout or "")
-        if not ok:
-            logger.warning("wifi add failed: %s",
-                           ((r.stderr or "") + (r.stdout or "")).strip()[:160])
-        return ok
+        with _Wpa(iface) as w:
+            nid = w.cmd("ADD_NETWORK")
+            if not nid.isdigit():
+                return "failed"
+            ok = all(w.cmd(c) == "OK" for c in (
+                "SET_NETWORK %s ssid %s" % (nid, ssid.encode().hex()),
+                ("SET_NETWORK %s psk %s" % (nid, psk)) if psk else
+                ("SET_NETWORK %s key_mgmt NONE" % nid),
+                "SET_NETWORK %s scan_ssid 1" % nid,      # also finds a hidden network
+                "SELECT_NETWORK " + nid))                 # this one only, for the try
+            joined = False
+            end = time.time() + wait
+            while ok and time.time() < end:
+                st = w.status()
+                if st.get("wpa_state") == "COMPLETED" and st.get("id") == nid:
+                    joined = True
+                    break
+                time.sleep(0.5)
+            if not joined:
+                logger.warning("wifi: could not join %r — back to the saved networks", ssid)
+                _forget(w, nid)
+                return "failed"
+            # Keep the saved networks as fallbacks (she stays on the new one
+            # while it works, and drops back if it disappears).
+            w.cmd("ENABLE_NETWORK all")
     except Exception as exc:
-        logger.warning("wifi connect error: %s", exc)
-        return False
+        logger.warning("wifi join error: %s", exc)
+        return "failed"
+    logger.info("wifi: joined %r on %s — waiting for an address", ssid, iface)
+    end = time.time() + 25
+    while time.time() < end:
+        if is_online(2.0):
+            return "online"
+        time.sleep(1)
+    return "no_internet"
+
+
+def connect(ssid: str, password: str = "") -> bool:
+    """Dashboard API: True if she joined the network."""
+    return join(ssid, password) in ("online", "no_internet")
