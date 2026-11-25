@@ -349,7 +349,8 @@ class SecurityConfig:
     # a face. Face recognition only suppresses alerts when it sees the master.
     guard_motion_detection: bool = True     # alert on movement/body, not just faces
     guard_sensitivity: str = "medium"       # low | medium | high (how little movement triggers)
-    guard_detect_person: bool = True        # label alerts "a person" vs "movement" (HOG)
+    guard_detect_person: bool = True        # alert only when the NPU sees a person where it moved
+    guard_person_min_score: float = 0.55    # YOLOv8s person score needed (mirror jacket scored 0.40)
     guard_alert_cooldown: float = 30.0      # min seconds between phone alerts
     # Disarming is master-only (arming isn't — it's harmless). Because face
     # recognition is unreliable, the RELIABLE master path to disarm by voice is a

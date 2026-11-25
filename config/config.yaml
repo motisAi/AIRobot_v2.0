@@ -347,11 +347,16 @@ security:
 
   # --- Home guard / security mode ---
   # When ARMED (say "Stella, guard on", text "guard on", or use the dashboard),
-  # Stella alerts on MOVEMENT or a human body — she does NOT need to see a face.
+  # Stella alerts when a PERSON moves in view — she does NOT need to see a face.
+  # Movement is found first (cheap); then YOLOv8s on the NPU checks that a person
+  # is where it moved, so sunlight, shadows and exposure changes don't alert.
+  # Frames that moved without a person are kept in data/guard/ for review.
   # Face recognition only SUPPRESSES alerts: if she sees you, it's not an intruder.
-  guard_motion_detection: true   # alert on movement/body (recommended). false = face-only
+  # Guard on/off survives restarts (data/guard_state.json).
+  guard_motion_detection: true   # alert on movement (recommended). false = face-only
   guard_sensitivity: "medium"    # low | medium | high  (high = smaller movements trigger)
-  guard_detect_person: true      # label alerts "a person" vs "movement" (body detector)
+  guard_detect_person: true      # true = alert only on a person; false = any movement alerts
+  guard_person_min_score: 0.55   # person score needed (you: 0.93; jacket in the mirror: 0.40)
   guard_alert_cooldown: 30       # minimum seconds between phone alerts
   # Disarming is master-only (arming isn't). Face rec is unreliable, so the
   # reliable way to disarm by VOICE is a secret phrase; Telegram always works.

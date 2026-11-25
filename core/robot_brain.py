@@ -92,6 +92,9 @@ class Memory:
     expiry: Optional[datetime] = None
 
 
+GUARD_STATE_FILE = PROJECT_ROOT / "data" / "guard_state.json"
+
+
 class RobotBrain:
     """
     Central control system for the robot.
@@ -145,7 +148,7 @@ class RobotBrain:
         self.last_master_time = 0.0  # when the master was last recognised (guard grace)
         self.authenticated = False
         self.master_mode = False
-        self.guard_mode = False   # home-guard/security mode (master toggles it)
+        self._guard_mode = self._load_guard_mode()   # home-guard/security mode; survives restarts
         self.sleeping = False     # nap mode: only the wake word wakes her (main._handle_wake_word)
         
         # Timers and counters
@@ -1325,6 +1328,35 @@ class RobotBrain:
             {'x': 0, 'y': 1}
         ]
     
+    # Guard mode is kept on disk: a restart (watchdog, update, power cut) used to
+    # disarm her silently while the master was out. Every place that sets
+    # brain.guard_mode goes through the setter below.
+    @property
+    def guard_mode(self) -> bool:
+        return self._guard_mode
+
+    @guard_mode.setter
+    def guard_mode(self, on) -> None:
+        on = bool(on)
+        if on == self._guard_mode:
+            return
+        self._guard_mode = on
+        try:
+            tmp = GUARD_STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps({'armed': on, 'since': datetime.now().isoformat()}))
+            tmp.replace(GUARD_STATE_FILE)
+        except Exception as e:
+            self.logger.warning(f"Guard state not saved: {e}")
+
+    def _load_guard_mode(self) -> bool:
+        try:
+            return bool(json.loads(GUARD_STATE_FILE.read_text()).get('armed', False))
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            self.logger.warning(f"Guard state unreadable ({e}) — starting disarmed")
+            return False
+
     def _save_state(self):
         """Save current state to disk"""
         state_data = {

@@ -352,8 +352,21 @@ class AIRobot:
                          "ready (Telegram)" if self.notifier.available
                          else "off (set TELEGRAM_TOKEN + TELEGRAM_CHAT_ID in .env)")
 
-        # --- Motion / presence guard (alerts on movement or a body, NO face
+        # --- Motion / presence guard (alerts on a moving person, NO face
         #     needed). Face recognition only suppresses alerts when it sees you.
+        #     The person check runs on the NPU, loaded after the offline brain
+        #     (ai_engine.start) like the face models.
+        person_detector = None
+        if getattr(security_config, 'guard_detect_person', True):
+            try:
+                from parts_used.hailo_npu import get_npu
+                from modules.vision.hailo_people import PersonDetector
+                person_detector = PersonDetector(
+                    get_npu(), PROJECT_ROOT / "data" / "models" / "hailo" / "yolov8s.hef",
+                    min_score=getattr(security_config, 'guard_person_min_score', 0.55))
+            except Exception as e:
+                self.logger.error("✗ Guard person check unavailable (%s) — "
+                                  "any movement will alert", e)
         self.motion_guard = None
         try:
             from modules.vision.motion_guard import MotionGuard
@@ -362,13 +375,24 @@ class AIRobot:
                 enabled=getattr(security_config, 'guard_motion_detection', True),
                 sensitivity=getattr(security_config, 'guard_sensitivity', 'medium'),
                 cooldown=getattr(security_config, 'guard_alert_cooldown', 30.0),
-                detect_person=getattr(security_config, 'guard_detect_person', True),
+                person_detector=person_detector,
+                snapshot_dir=PROJECT_ROOT / "data" / "guard",
             )
             self.motion_guard.start()
-            self.logger.info("✓ Motion guard ready (sensitivity=%s)",
-                             getattr(security_config, 'guard_sensitivity', 'medium'))
+            self.logger.info("✓ Motion guard ready (sensitivity=%s, person check=%s)",
+                             getattr(security_config, 'guard_sensitivity', 'medium'),
+                             "NPU" if person_detector else "off")
         except Exception as e:
             self.logger.error("✗ Motion guard init failed: %s", e)
+        # Guard mode survives restarts (robot_brain keeps it in data/guard_state.json):
+        # tell the master she came back up still guarding.
+        if getattr(self.brain, 'guard_mode', False):
+            self.logger.warning("Guard mode restored after restart — still guarding")
+            if self.notifier.available:
+                threading.Thread(
+                    target=self.notifier.send_message,
+                    args=("🔄 I restarted and I'm still guarding the house.",),
+                    daemon=True).start()
 
         # --- Reminders / timers ---
         self.reminders = ReminderManager(
