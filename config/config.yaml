@@ -17,10 +17,7 @@ behavior:
   greeting_message: "Hi {name}, how can I help you?"
   goodbye_message: "Goodbye! Talk to you later."
   unknown_person_response: "Hello! I don't think we've met. What's your name?"
-  # TEMP false (2026-11-23 night): the new ArcFace face DB is empty until Moti
-  # re-enrols, so she re-greeted him as a stranger every minute. Set back to
-  # true after the enrolment.
-  learn_new_faces: false         # auto-remember new people it meets
+  learn_new_faces: true          # auto-remember new people it meets
   learn_new_objects: true
   remember_conversations: true   # save chat history per user
   max_memories: 1000
