@@ -114,7 +114,13 @@ class TextToSpeechModule:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_index = {}
         self._load_cache_index()
-        
+
+        # Long-running Piper with the voice loaded (see _piper_persistent)
+        self._piper_proc = None
+        self._piper_args = None
+        self._piper_dir = None
+        self._piper_lock = threading.Lock()
+
         # Threading
         self.speech_thread = None
         
@@ -342,7 +348,10 @@ class TextToSpeechModule:
         # Clean up pygame
         if PYGAME_AVAILABLE:
             pygame.mixer.quit()
-        
+
+        with self._piper_lock:
+            self._piper_close()
+
         self.logger.info("TTS service stopped")
     
     def speak(self, text: str, priority: int = 5, wait: bool = False):
@@ -508,19 +517,21 @@ class TextToSpeechModule:
             if self.engine_type == 'piper':
                 # Neural offline voice: pipe text -> piper -> wav
                 import subprocess
-                proc = subprocess.run(
-                    [self.piper_binary,
-                     '--model', self.piper_voice,
-                     '--length_scale', str(self.piper_length_scale),
-                     '--noise_scale', str(self.piper_noise_scale),
-                     '--output_file', output_file],
-                    input=text.encode('utf-8'),
-                    capture_output=True, timeout=30,
-                )
-                if proc.returncode != 0 or not Path(output_file).exists():
-                    self.logger.error("Piper synth failed: %s",
-                                      proc.stderr.decode('utf-8', 'ignore')[:200])
-                    return None
+                if not self._piper_persistent(text, output_file):
+                    # one Piper run for this sentence (loads the voice every time)
+                    proc = subprocess.run(
+                        [self.piper_binary,
+                         '--model', self.piper_voice,
+                         '--length_scale', str(self.piper_length_scale),
+                         '--noise_scale', str(self.piper_noise_scale),
+                         '--output_file', output_file],
+                        input=text.encode('utf-8'),
+                        capture_output=True, timeout=30,
+                    )
+                    if proc.returncode != 0 or not Path(output_file).exists():
+                        self.logger.error("Piper synth failed: %s",
+                                          proc.stderr.decode('utf-8', 'ignore')[:200])
+                        return None
                 # Optional pitch shift via sox (semitones -> cents).
                 if abs(self.piper_pitch) > 0.01:
                     try:
@@ -575,6 +586,58 @@ class TextToSpeechModule:
                 os.unlink(output_file)
             return None
     
+    def _piper_persistent(self, text: str, output_file: str) -> bool:
+        """Synthesize with a Piper process that keeps the voice model loaded: it
+        reads one line per utterance and prints the WAV it wrote. ~0.8 s for a
+        typical sentence instead of ~2 s for a fresh `piper` run that loads the
+        63 MB voice every time (measured 2026-11-28). False on any trouble —
+        the caller then runs Piper the old way."""
+        import select
+        import subprocess
+        line = " ".join(str(text).split())
+        if not line:
+            return False
+        args = [self.piper_binary, '--model', self.piper_voice,
+                '--length_scale', str(self.piper_length_scale),
+                '--noise_scale', str(self.piper_noise_scale)]
+        with self._piper_lock:
+            try:
+                p = self._piper_proc
+                if p is None or p.poll() is not None or args != self._piper_args:
+                    self._piper_close()
+                    self._piper_dir = tempfile.mkdtemp(prefix="piper_", dir=self.cache_dir)
+                    p = self._piper_proc = subprocess.Popen(
+                        args + ['--output_dir', self._piper_dir], stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                    self._piper_args = args
+                p.stdin.write((line + "\n").encode("utf-8"))
+                p.stdin.flush()
+                if not select.select([p.stdout], [], [], 30.0)[0]:
+                    raise TimeoutError("no answer in 30 s")
+                path = p.stdout.readline().decode("utf-8", "ignore").strip()
+                if not path or not os.path.exists(path):
+                    raise RuntimeError("no WAV written (%r)" % path)
+                os.replace(path, output_file)
+                return True
+            except Exception as exc:
+                self.logger.warning("Persistent Piper failed (%s) — one-off Piper instead", exc)
+                self._piper_close()
+                return False
+
+    def _piper_close(self):
+        """Stop the long-running Piper (call with _piper_lock held)."""
+        p, self._piper_proc = self._piper_proc, None
+        if p is not None:
+            try:
+                p.stdin.close()
+                p.wait(timeout=2)
+            except Exception:
+                p.kill()
+        if self._piper_dir:
+            import shutil
+            shutil.rmtree(self._piper_dir, ignore_errors=True)
+            self._piper_dir = None
+
     def _generate_nonlatin(self, text: str, output_file: str) -> bool:
         """Synthesize non-Latin speech (e.g. Hebrew) to a WAV at output_file.
 
