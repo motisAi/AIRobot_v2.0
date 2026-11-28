@@ -96,12 +96,28 @@ class HailoDetector:
         self._hailo_params = None
         self._cv_net = None
         self._input_shape: Tuple[int, int] = (640, 640)
+        # The guard's YOLOv8s on the shared NPU (modules/vision/hailo_people.py),
+        # set by main.py: object detection then costs the CPU next to nothing.
+        self._shared = None
+        self._npu_errors = 0
+
+    def use_shared(self, detector) -> None:
+        """Run on the shared NPU through the guard's detector (call before start)."""
+        self._shared = detector
+
+    @property
+    def busy(self) -> bool:
+        """True while the offline brain holds the shared chip (skip the frame)."""
+        return self._backend == "npu" and self._shared.busy
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     def start(self) -> bool:
         """Initialize the best available backend."""
+        if self._shared is not None:
+            self._backend = "npu"
+            return True
         if system_config.enable_hailo and HAILO_AVAILABLE:
             if self._init_hailo():
                 return True
@@ -139,11 +155,31 @@ class HailoDetector:
     # ------------------------------------------------------------------
     def detect(self, image: np.ndarray) -> List[Detection]:
         """Run detection on a BGR image and return a list of Detection."""
+        if self._backend == "npu":
+            return self._detect_npu(image)
         if self._backend == "hailo":
             return self._detect_hailo(image)
         elif self._backend == "opencv_dnn":
             return self._detect_opencv(image)
         return []
+
+    # ------------------------------------------------------------------
+    # Shared NPU backend (the guard's YOLOv8s, NMS done on the chip)
+    # ------------------------------------------------------------------
+    def _detect_npu(self, image: np.ndarray) -> List[Detection]:
+        classes = self.classes_filter or range(len(COCO_CLASSES))
+        try:
+            found = self._shared.detect(image, classes=classes, min_score=self.conf_threshold)
+        except Exception as exc:
+            self._npu_errors += 1
+            if self._npu_errors in (1, 10, 100):
+                self.logger.warning("NPU object detection failed (%d times): %s", self._npu_errors, exc)
+            return []
+        found.sort(key=lambda d: d['score'], reverse=True)
+        return [Detection(label=COCO_CLASSES[d['class_id']] if d['class_id'] < len(COCO_CLASSES)
+                          else f"class_{d['class_id']}",
+                          class_id=d['class_id'], confidence=d['score'], bbox=d['box'])
+                for d in found[:self.max_detections]]
 
     # ------------------------------------------------------------------
     # Hailo backend

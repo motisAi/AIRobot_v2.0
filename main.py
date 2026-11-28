@@ -368,6 +368,11 @@ class AIRobot:
             except Exception as e:
                 self.logger.error("✗ Guard person check unavailable (%s) — "
                                   "any movement will alert", e)
+        # Object detection borrows the same model on the shared NPU instead of
+        # running YOLOv8n on the CPU (heat).
+        od = self.modules.get('object_detection')
+        if person_detector is not None and od is not None:
+            od.detector.use_shared(person_detector)
         self.motion_guard = None
         try:
             from modules.vision.motion_guard import MotionGuard
@@ -1032,10 +1037,13 @@ class AIRobot:
     def _lips_moved_recently(self, seconds: float = 4.0) -> bool:
         """True if a face in view moved its lips in the last few seconds, i.e.
         the wake word came from a person in front of her, not the TV. True when
-        the check can't run (no camera / FaceMesh) or is switched off."""
+        the check can't run (no camera / FaceMesh) or is switched off. While
+        she rests from heat the lip tracking is paused: a face in view will do."""
         if not getattr(behavior_config, 'speech_needs_lips', True):
             return True
         face = self.modules.get('face_recognition')
+        if face is not None and getattr(self, 'resting', False):
+            return face.faces_seen_within(seconds)
         if face is None or not face.lips_available():
             return True
         now = time.time()
@@ -1049,7 +1057,8 @@ class AIRobot:
         if getattr(self, 'conversation', None) and self.conversation.active:
             return  # already conversing
         if not self._lips_moved_recently():
-            self.logger.info("Wake word ignored — no face in view moved its lips")
+            self.logger.info("Wake word ignored — %s", "resting from heat and nobody in view"
+                             if getattr(self, 'resting', False) else "no face in view moved its lips")
             return
         brain = getattr(self, 'brain', None)
         if brain is not None and getattr(brain, 'sleeping', False):
@@ -1260,8 +1269,85 @@ class AIRobot:
             except Exception as e:
                 self.logger.error(f"telegram start failed: {e}")
         threading.Thread(target=self._network_monitor_loop, daemon=True).start()
+        self._start_heat_watchdog()
 
         self.logger.info("All modules started")
+
+    # ---- heat watchdog (parts_used/pi_thermal.py) ---------------------------
+    def _start_heat_watchdog(self):
+        """Too hot even with the fan at full speed -> she rests: Telegram + a
+        spoken notice, and the camera work that heats the CPU pauses until she
+        has cooled down. Hearing, talking, faces and the guard keep running."""
+        self.resting = False
+        self._rest_paused = []          # (what, how to restart it)
+        self.thermal = None
+        if not getattr(system_config, 'heat_watchdog', True):
+            return
+        try:
+            from parts_used.pi_thermal import ThermalWatchdog
+            self.thermal = ThermalWatchdog(
+                on_rest=self._heat_rest, on_resume=self._heat_resume, on_fan_fault=self._fan_fault,
+                log_c=system_config.heat_log_c, rest_c=system_config.heat_rest_c,
+                rest_after_s=system_config.heat_rest_after_s, resume_c=system_config.heat_resume_c,
+                resume_after_s=system_config.heat_resume_after_s,
+                fan_fault_after_s=system_config.fan_fault_after_s,
+                logger=logging.getLogger("Heat"))
+            if not self.thermal.start():
+                self.thermal = None
+        except Exception as e:
+            self.logger.error("✗ Heat watchdog failed to start: %s", e)
+            self.thermal = None
+
+    def _notify(self, text: str):
+        """Telegram message to the master, without blocking the caller."""
+        if getattr(self, 'notifier', None) and self.notifier.available:
+            threading.Thread(target=self.notifier.send_message, args=(text,), daemon=True).start()
+
+    def _heat_rest(self, temp: float):
+        paused = []
+        face = self.modules.get('face_recognition')
+        if face is not None and face.lips_available():
+            face.liveness.stop()
+            paused.append(("lip and blink tracking", face.liveness.start))
+        od = self.modules.get('object_detection')
+        if od is not None and getattr(od, '_running', False):
+            od.stop()
+            paused.append(("object detection", od.start))
+        ho = getattr(self, 'hand_offer', None)
+        if ho is not None and getattr(ho, '_running', False):
+            ho.stop()
+            paused.append(("handshake watching", ho.start))
+        hm = getattr(self, 'hand_mirror', None)
+        if hm is not None and getattr(hm, 'active', False):
+            hm.set_active(False)        # a one-off "copy my hand": not restarted
+            paused.append(("copying your hand", None))
+        self._rest_paused = paused
+        self.resting = True
+        what = ", ".join(w for w, _ in paused) or "nothing was running"
+        self.logger.warning("HEAT REST at %.1f °C — paused: %s", temp, what)
+        self._notify("🔥 My circuits are overheating (%.0f °C) even with my fan at full speed. "
+                     "I need to rest for a while, so I've paused my camera work (%s) until I cool "
+                     "down. I can still hear you, talk, see faces and guard the house." % (temp, what))
+        self._announce("My circuits are overheating. I need to rest for a while.")
+
+    def _heat_resume(self, temp: float):
+        self.resting = False
+        for what, restart in self._rest_paused:
+            if restart is None:
+                continue
+            try:
+                restart()
+            except Exception as e:
+                self.logger.error("could not restart %s after the heat rest: %s", what, e)
+        self._rest_paused = []
+        self.logger.info("HEAT REST over at %.1f °C — camera work restarted", temp)
+        self._notify("✅ I've cooled down (%.0f °C). Back to work." % temp)
+        self._announce("I've cooled down. Back to work.")
+
+    def _fan_fault(self, temp: float, state: int):
+        self._notify("⚠️ My cooling fan has stopped: I'm at %.0f °C and it should be running, "
+                     "but it reads 0 rpm. Please check it." % temp)
+        self._announce("My cooling fan has stopped. Please check it.")
 
     # ---- screen-face helpers (safe no-ops if no face is connected) --------
     def face_emotion(self, value, intensity=1.0):

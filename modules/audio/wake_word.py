@@ -91,6 +91,9 @@ class WakeWordModule:
         # look") is still caught, while ordinary speech maps to "[unk]".
         self.use_grammar = bool(getattr(model_config, "wake_word_grammar", True))
         self.min_conf = float(getattr(model_config, "wake_word_min_conf", 0.6))
+        # A real "hey" lasts ~0.25 s. On 2026-11-25 the grammar stretched one
+        # "hey" over 5.4 s of noise before "stella" and woke her to no one.
+        self.max_word_s = float(getattr(model_config, "wake_word_max_word_s", 0.9))
         self.detector_mode = self._select_mode()
         self.porcupine = None
         self._vosk_model = None
@@ -397,11 +400,14 @@ class WakeWordModule:
             target = phrase.split()
             for i in range(len(words) - len(target) + 1):
                 seg = words[i:i + len(target)]
-                # the phrase's words, in order, each sure enough, and said
-                # together (no other speech between "hey" and "stella")
+                # the phrase's words, in order, each sure enough, said together
+                # (no other speech between "hey" and "stella"), and each word
+                # before the last a real word's length, not noise stretched into
+                # it (the last one may be drawn out: "Stellaaa")
                 if ([w["word"] for w in seg] == target
                         and min(float(w.get("conf", 0.0)) for w in seg) >= self.min_conf
-                        and all(b["start"] - a["end"] <= 0.6 for a, b in zip(seg, seg[1:]))):
+                        and all(b["start"] - a["end"] <= 0.6 for a, b in zip(seg, seg[1:]))
+                        and all(w["end"] - w["start"] <= self.max_word_s for w in seg[:-1])):
                     self.logger.info("wake heard: %s -> wake", heard)
                     return True
         self.logger.info("wake heard: %s -> no wake", heard)

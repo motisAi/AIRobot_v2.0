@@ -15,7 +15,7 @@ scored 'person' 0.36-0.40 on a jacket reflected in the hall mirror, hence the
 0.55 default.
 """
 
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -24,8 +24,9 @@ COCO_NAMES = {0: "person", 15: "cat", 16: "dog"}
 
 
 class PersonDetector:
-    """YOLOv8s on the NPU. detect() returns {'label', 'score', 'box': (x, y, w, h)}
-    in the coordinates of the frame it was given."""
+    """YOLOv8s on the NPU. detect() returns {'label', 'class_id', 'score',
+    'box': (x, y, w, h)} in the coordinates of the frame it was given. The
+    object detection module borrows it for all 80 classes (parts_used/hailo_10h.py)."""
 
     def __init__(self, npu, hef_path, min_score: float = 0.55):
         self.npu = npu
@@ -39,7 +40,8 @@ class PersonDetector:
         return self.npu.busy
 
     def detect(self, frame_bgr: np.ndarray, classes: Sequence[int] = (0,),
-               timeout_ms: int = 5000) -> List[dict]:
+               timeout_ms: int = 5000, min_score: Optional[float] = None) -> List[dict]:
+        min_score = self.min_score if min_score is None else float(min_score)
         h, w = frame_bgr.shape[:2]
         scale = min(self.iw / w, self.ih / h)
         small = cv2.resize(frame_bgr, (int(w * scale), int(h * scale)))
@@ -54,10 +56,10 @@ class PersonDetector:
             i += 1
             if cls in classes:
                 for y1, x1, y2, x2, score in flat[i:i + n * 5].reshape(n, 5):
-                    if score < self.min_score:
+                    if score < min_score:
                         continue
                     x, y = max(0.0, x1 * self.iw / scale), max(0.0, y1 * self.ih / scale)
-                    found.append({'label': COCO_NAMES.get(cls, str(cls)),
+                    found.append({'label': COCO_NAMES.get(cls, str(cls)), 'class_id': cls,
                                   'score': float(score),
                                   'box': (int(x), int(y),
                                           int(min(w, x2 * self.iw / scale) - x),

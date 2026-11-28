@@ -115,6 +115,7 @@ class ModelConfig:
     liveness_enabled: bool = True
     liveness_fps: int = 15
     liveness_max_faces: int = 3   # faces followed at once (blinks + lips), one FaceMesh each
+    liveness_max_mesh_per_s: float = 15.0   # FaceMesh runs per second shared by all faces (CPU heat)
 
     # Object Detection Settings (YOLO with Hailo)
     object_model: str = "yolov8n"  # Nano version for speed
@@ -165,6 +166,7 @@ class ModelConfig:
     # "hey stella" in voices that free text garbles). False = free-text matching.
     wake_word_grammar: bool = True
     wake_word_min_conf: float = 0.6     # grammar mode: each wake word at least this sure
+    wake_word_max_word_s: float = 0.9   # grammar mode: "hey" lasts ~0.25 s; longer = noise stretched into it
     
     # Voice Identification
     voice_embedding_size: int = 512
@@ -304,7 +306,17 @@ class SystemConfig:
     audio_process_interval: float = 0.05  # 50ms
     sensor_read_interval: float = 0.5  # 500ms
     health_check_interval: float = 5.0  # 5 seconds
-    
+
+    # Heat watchdog (parts_used/pi_thermal.py). The fan reaches full speed at
+    # 65 C (/boot/firmware/config.txt); the Pi slows itself down from 80 C.
+    heat_watchdog: bool = True
+    heat_log_c: float = 60.0            # above this, log the temperature once a minute
+    heat_rest_c: float = 80.0           # rest (pause the camera work) at or above this...
+    heat_rest_after_s: float = 60.0     # ...for this long
+    heat_resume_c: float = 65.0         # back to work at or below this...
+    heat_resume_after_s: float = 120.0  # ...for this long
+    fan_fault_after_s: float = 30.0     # fan switched on but 0 rpm this long = fan fault
+
     # Memory Management
     max_memory_percent: float = 80.0
     clear_cache_threshold: float = 70.0

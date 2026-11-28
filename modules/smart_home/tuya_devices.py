@@ -4,6 +4,12 @@ Loads devices from tinytuya's devices.json (id / ip / key / version) produced by
 `python -m tinytuya wizard`. Control is LOCAL (LAN) — no cloud needed at command
 time once the local key is known. Stella reaches the device on whatever network
 they share (home WiFi now; RobotNet if moved there later).
+
+Addresses change (router DHCP, a new network): when a device doesn't answer at
+its saved IP, she listens for its broadcast by device ID (up to ~18 s), takes
+the new IP and retries once. All saved devices are checked this way at start-up
+in the background. A re-paired device gets a NEW local key: that still needs the
+wizard (Tuya IoT Core subscription).
 """
 
 from __future__ import annotations
@@ -21,6 +27,9 @@ except Exception:  # pragma: no cover
     TUYA_OK = False
 
 logger = logging.getLogger("Tuya")
+
+# tinytuya error codes meaning "nobody answered at that address"
+_UNREACHABLE = ("901", "902", "905")   # connect failed, timeout, offline
 
 
 class TuyaDevices:
@@ -49,8 +58,48 @@ class TuyaDevices:
                 }
             logger.info("Tuya: loaded %d device(s): %s",
                         len(self.devices), list(self.devices.keys()))
+            if self.devices:
+                threading.Thread(target=self._check_all, daemon=True, name="tuya_check").start()
         except Exception as exc:
             logger.warning("Tuya load failed: %s", exc)
+
+    # -- addresses ---------------------------------------------------------
+    def _check_all(self):
+        """Start-up: make sure every device answers; find the ones that moved."""
+        for key in list(self.devices):
+            try:
+                with self._lock:
+                    s = self._dev(self.devices[key]).status()
+                if not self._unreachable(s):
+                    logger.info("Tuya '%s' answers at %s", key, self.devices[key]["ip"])
+                    continue
+            except Exception:
+                pass
+            if not self._relocate(key):
+                logger.warning("Tuya '%s' not found on the network (saved address %s). Is it "
+                               "plugged in and on Stella's WiFi or RobotNet?", key, self.devices[key]["ip"])
+
+    @staticmethod
+    def _unreachable(res) -> bool:
+        return not res or (isinstance(res, dict) and str(res.get("Err")) in _UNREACHABLE)
+
+    def _relocate(self, key: str) -> bool:
+        """Find the device by its ID on every network Stella is on; True when
+        found (its IP / protocol version updated)."""
+        info = self.devices[key]
+        try:
+            found = tinytuya.find_device(dev_id=info["id"])
+        except Exception as exc:
+            logger.warning("Tuya scan for '%s' failed: %s", key, exc)
+            return False
+        if not found or not found.get("ip"):
+            return False
+        if found["ip"] != info["ip"]:
+            logger.info("Tuya '%s' moved: %s -> %s", key, info["ip"], found["ip"])
+        info["ip"] = found["ip"]
+        if found.get("version"):
+            info["version"] = float(found["version"])
+        return True
 
     # -- matching / API ----------------------------------------------------
     def _match(self, name: str):
@@ -95,6 +144,9 @@ class TuyaDevices:
         try:
             with self._lock:
                 res = self._dev(info).set_status(bool(on), self.switch_dp)
+            if self._unreachable(res) and self._relocate(key):
+                with self._lock:
+                    res = self._dev(info).set_status(bool(on), self.switch_dp)
             err = isinstance(res, dict) and res.get("Error")
             logger.info("Tuya '%s' -> %s%s", key, "ON" if on else "OFF",
                         f" ERROR: {res}" if err else "")
@@ -110,6 +162,9 @@ class TuyaDevices:
         try:
             with self._lock:
                 s = self._dev(self.devices[key]).status()
+            if self._unreachable(s) and self._relocate(key):
+                with self._lock:
+                    s = self._dev(self.devices[key]).status()
             v = (s or {}).get("dps", {}).get(str(self.switch_dp))
             return "ON" if v else ("OFF" if v is not None else "unknown")
         except Exception:

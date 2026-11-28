@@ -303,7 +303,9 @@ model:
   liveness_enabled: true
   liveness_fps: 15
   liveness_max_faces: 3          # faces followed at once (blinks + lips)
-  # Object detection: runs on the CPU via OpenCV-DNN (data/models/yolov8n.onnx). The Hailo NPU serves faces + the offline brain.
+  liveness_max_mesh_per_s: 15    # FaceMesh runs per second shared by all faces (was 24; CPU heat)
+  # Object detection: YOLOv8s on the Hailo NPU, shared with the guard's person check
+  # (data/models/hailo/yolov8s.hef); falls back to the CPU (OpenCV-DNN, data/models/yolov8n.onnx).
   object_model: "yolov8n"
   object_confidence_threshold: 0.5
   # Voice (Text-to-Speech). Piper = free, offline, natural neural voice.
@@ -336,12 +338,30 @@ model:
   # catches it in voices the free transcription garbles. false = free-text matching.
   wake_word_grammar: true
   wake_word_min_conf: 0.6   # each wake word must be at least this sure (0-1)
+  # A real "hey" lasts ~0.25 s. On 2026-11-25 Vosk stretched one "hey" over 5.4 s
+  # of noise before "stella" and woke her to no one.
+  wake_word_max_word_s: 0.9
 
 # ------------------------------------------------------------------ system
 system:
   enable_hailo: false            # keep false: the old HailoDetector opens its OWN VDevice, which would clash
                                  # with the shared one (faces + offline brain, parts_used/hailo_npu.py); object
-                                 # detection runs on the CPU (OpenCV-DNN), scene understanding on the cloud VLM
+                                 # detection borrows the guard's model on the shared chip instead
+                                 # (CPU OpenCV-DNN fallback), scene understanding on the cloud VLM
+
+  # Heat watchdog (parts_used/pi_thermal.py). The fan is at full speed from 65 °C
+  # (/boot/firmware/config.txt fan_temp*); the Pi slows itself down from 80 °C.
+  # Still at heat_rest_c for heat_rest_after_s -> Telegram + spoken notice, and she
+  # pauses the camera work that heats the CPU (lip/blink tracking, object detection,
+  # hand copying); hearing, talking, faces and the guard keep running. Back to work
+  # after heat_resume_after_s at or below heat_resume_c.
+  heat_watchdog: true
+  heat_log_c: 60                 # above this, one log line a minute
+  heat_rest_c: 80
+  heat_rest_after_s: 60
+  heat_resume_c: 65
+  heat_resume_after_s: 120
+  fan_fault_after_s: 30          # fan switched on but 0 rpm this long -> "my fan has stopped"
 
   frame_skip: 8                  # process every Nth camera frame (higher = lighter CPU)
   auto_learning_enabled: true

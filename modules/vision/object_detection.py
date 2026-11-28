@@ -112,6 +112,8 @@ class ObjectDetectionModule:
         now = time.time()
         if now - getattr(self, "_last_detect_t", 0.0) < self.MIN_DETECT_INTERVAL:
             return
+        if self.detector.busy:          # the offline brain is answering on the shared NPU
+            return
         self._last_detect_t = now
 
         detections = self.detector.detect(frame.image)

@@ -292,6 +292,7 @@ class FaceRecognitionModule:
                     blink_window_s=getattr(security_config, 'liveness_blink_window_s', 20.0),
                     decide_after_s=getattr(security_config, 'liveness_decide_after_s', 12.0),
                     max_faces=getattr(model_config, 'liveness_max_faces', 3),
+                    max_mesh_per_s=getattr(model_config, 'liveness_max_mesh_per_s', 15.0),
                     blinks_needed=getattr(security_config, 'liveness_blinks_needed', 1),
                     logger=logging.getLogger("Liveness"))
                 self.liveness = mon if mon.start() else None
@@ -960,6 +961,11 @@ class FaceRecognitionModule:
     def lips_available(self) -> bool:
         """True when the lip-movement check can run (camera + FaceMesh monitor)."""
         return self.liveness is not None and self.liveness.running
+
+    def faces_seen_within(self, seconds: float) -> bool:
+        """True if any face was in view during the last `seconds`."""
+        since = time.time() - seconds
+        return any(faces for t, faces in tuple(self._face_history) if t >= since)
 
     def who_spoke(self, t0: float, t1: float, min_activity: float) -> Optional[Dict]:
         """The person whose lips moved most while someone spoke during [t0, t1]
