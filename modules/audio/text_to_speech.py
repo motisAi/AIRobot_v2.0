@@ -385,13 +385,17 @@ class TextToSpeechModule:
             return False
         text = text.strip()
         self.speaking = True
+        t0 = time.time()
         try:
             audio_file = self._get_cached_audio(text)
             if audio_file and Path(audio_file).exists():
+                # (when the voice started and what it took: per-answer timing line)
+                self.last_synth, self.last_voice_start = ('cached', time.time() - t0), time.time()
                 self._play_audio(audio_file)
                 return True
             audio_file = self._generate_audio(text)
             if audio_file and Path(audio_file).exists():
+                self.last_synth, self.last_voice_start = (self.engine_type, time.time() - t0), time.time()
                 self._play_audio(audio_file)   # play FIRST, then cache (rename)
                 self._cache_audio(text, audio_file)
                 return True

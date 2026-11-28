@@ -75,6 +75,7 @@ class ConversationManager:
         self._dashboard_log(f"{behavior_config.robot_name}: {text}")
         tts = self.robot.modules.get('tts')
         if tts and getattr(tts, 'running', False):
+            t_call = time.time()
             try:
                 self._face_speak(True)   # move the mouth while she talks
                 # Prefer the reliable inline path; fall back to queued speak.
@@ -88,6 +89,21 @@ class ConversationManager:
                 self.logger.warning("speak failed: %s", exc)
             finally:
                 self._face_speak(False)
+            self._log_turn_timing(t_call, tts)
+
+    def _log_turn_timing(self, t_call: float, tts):
+        """One line per answer: where the seconds went between the end of the
+        person's sentence and her voice (answers felt slow, 2026-11-28)."""
+        turn, self._turn = getattr(self, '_turn', None), None
+        start = getattr(tts, 'last_voice_start', None)
+        if not turn or not turn.get('end') or not start or start < t_call:
+            return
+        st = turn.get('stt') or {}
+        synth = getattr(tts, 'last_synth', ('?', 0.0))
+        self.logger.info("TIMING: her voice %.1f s after you stopped = end-of-speech wait %.1f + "
+                         "speech-to-text %.1f (%s) + answer %.1f + voice %.1f (%s)",
+                         start - turn['end'], st.get('end_wait', 0.0), st.get('stt_s', 0.0),
+                         st.get('stt'), t_call - turn['heard'], start - t_call, synth[0])
 
     def _face_speak(self, on):
         fn = getattr(self.robot, 'face_speak', None)
@@ -226,6 +242,9 @@ class ConversationManager:
 
                 print(f"\nYou: {text}", flush=True)
                 self.logger.info("HEARD: %s", text)   # goes to stella.log
+                win = getattr(speech, 'last_window', None)
+                self._turn = {'end': win[1] if win else None, 'heard': time.time(),
+                              'stt': getattr(speech, 'last_timing', None)}
                 try:
                     self.robot._conv_activity = time.monotonic()
                 except Exception:

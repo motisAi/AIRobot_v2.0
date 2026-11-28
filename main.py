@@ -1438,6 +1438,8 @@ class AIRobot:
         _th.Thread(target=loop, name="gaze_feed", daemon=True).start()
         self.logger.info("✓ Gaze feed started (screen face + LCD eyes follow the primary face)")
 
+    OFFLINE_ANNOUNCE_S = 30.0   # say "I've lost my internet" only after this long offline
+
     def _network_monitor_loop(self):
         """Announce (once) when the internet connection is lost, and tell the
         user how to connect her to another network (WiFi QR code)."""
@@ -1454,8 +1456,14 @@ class AIRobot:
             self.logger.info("Network monitor: starting OFFLINE — will announce offline mode once")
         last_said = 0.0
         misses = 0
+        first_miss = None       # when the current outage started
+        said_offline = False    # an offline message was spoken for this outage
         while self.running:
             online = wifi.is_online()
+            if online:
+                first_miss = None
+            elif first_miss is None:
+                first_miss = time.time()
             # Tell the AI engine so it skips cloud providers while offline.
             eng = getattr(self, 'ai_engine', None)
             if eng is not None:
@@ -1472,6 +1480,7 @@ class AIRobot:
                 announced_offline_boot = True
                 last_said = time.time()
                 if not busy:
+                    said_offline = True
                     self._announce("Heads up — I do not have an internet connection right now, "
                                    "so I am running in offline mode. I can still talk, listen and "
                                    "recognise you. To connect me, wake me up, ask me to connect "
@@ -1480,18 +1489,24 @@ class AIRobot:
             if was_online and misses >= 2:
                 was_online = False
                 self.logger.warning("Internet connection LOST")
-                if not busy and time.time() - last_said > 1800:
-                    last_said = time.time()
-                    # (never say the wake phrase here: her own voice would wake her)
-                    self._announce("I've lost my internet connection. To connect me to "
-                                   "another network, wake me up, ask me to connect to the "
-                                   "network, and show me its Wi-Fi QR code.")
+            # Speak only when it lasts: on 2026-11-28 an 8 s blip got the whole
+            # message. (Cloud services are skipped from the first miss above.)
+            if (not was_online and not said_offline and first_miss is not None
+                    and time.time() - first_miss >= self.OFFLINE_ANNOUNCE_S
+                    and not busy and time.time() - last_said > 1800):
+                last_said = time.time()
+                said_offline = True
+                # (never say the wake phrase here: her own voice would wake her)
+                self._announce("I've lost my internet connection. To connect me to "
+                               "another network, wake me up, ask me to connect to the "
+                               "network, and show me its Wi-Fi QR code.")
             elif (not was_online) and online:
                 was_online = True
                 self.logger.info("Internet connection RESTORED")
-                if not busy and time.time() - last_said > 1800:
+                if said_offline and not busy:
                     last_said = time.time()
                     self._announce("My internet connection is back.")
+                said_offline = False
             time.sleep(8)
     
     def start_performance_monitor(self):

@@ -236,6 +236,9 @@ class FaceRecognitionModule:
         self.last_learn_reason = ''   # '' | 'not_live' | 'no_samples' | 'no_embeddings'
         # (time, recognised faces) of recent processed frames (~15 s at ~2.5 fps)
         self._face_history = deque(maxlen=40)
+        # person id -> when that person last showed a blink (see _remember_live)
+        self._live_ids: Dict[str, float] = {}
+        self.live_remember_s = float(getattr(security_config, 'liveness_remember_s', 300.0))
 
     def _init_hailo_engine(self) -> bool:
         """Load SCRFD + ArcFace onto the shared NPU. False -> use dlib."""
@@ -446,6 +449,7 @@ class FaceRecognitionModule:
                 # True = blinked recently, False = watched 12 s without a blink
                 # (photo), None = undecided / monitor off. Consumers gate on it.
                 live = self.liveness.is_live(face_area) if self.liveness is not None else None
+                live = self._remember_live(person_id, live)
 
                 # Create result
                 result = {
@@ -962,6 +966,20 @@ class FaceRecognitionModule:
         """True when the lip-movement check can run (camera + FaceMesh monitor)."""
         return self.liveness is not None and self.liveness.running
 
+    def _remember_live(self, person_id: str, live: Optional[bool]) -> Optional[bool]:
+        """A known person who has blinked stays proven for live_remember_s, even
+        when their face is lost and picked up again: on 2026-11-28 Moti held a
+        card next to his face, his track restarted (live=None) and she asked who
+        she was talking to. A 'photo' verdict (False) is never overridden."""
+        if person_id == 'unknown':
+            return live
+        now = time.time()
+        if live is True:
+            self._live_ids[person_id] = now
+        elif live is None and now - self._live_ids.get(person_id, 0.0) <= self.live_remember_s:
+            return True
+        return live
+
     def faces_seen_within(self, seconds: float) -> bool:
         """True if any face was in view during the last `seconds`."""
         since = time.time() - seconds
@@ -992,7 +1010,7 @@ class FaceRecognitionModule:
                 if same_face(box, f['location']):
                     who = {'id': f['id'], 'name': f['name'], 'is_master': f.get('is_master', False)}
                     break
-        who.update(live=top['live'], activity=round(top['activity'], 3),
+        who.update(live=self._remember_live(who['id'], top['live']), activity=round(top['activity'], 3),
                    others=[round(r['activity'], 3) for r in rep[1:]])
         return who
     

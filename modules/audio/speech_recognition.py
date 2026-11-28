@@ -236,7 +236,12 @@ class SpeechRecognitionModule:
             self.logger.info("Ignoring low-energy capture (rms=%.0f, %.2fs) — likely silence",
                              rms, voiced_secs)
             return None
-        return self._transcribe_pcm16k(pcm)
+        t_cap = time.time()
+        text = self._transcribe_pcm16k(pcm)
+        # for the conversation's per-answer timing line
+        self.last_timing = {'end_wait': t_cap - self.last_window[1],
+                            'stt': getattr(self, '_stt_used', None), 'stt_s': time.time() - t_cap}
+        return text
 
     def _is_speech(self, frame16k: bytes) -> bool:
         """VAD on a 30ms/16k frame; if VAD unavailable, use an energy gate."""
@@ -334,10 +339,12 @@ class SpeechRecognitionModule:
     def _transcribe_pcm16k_raw(self, pcm: bytes) -> Optional[str]:
         """Transcribe raw 16k mono PCM using the configured STT mode."""
         mode = self.stt_mode
+        self._stt_used = None
         # Groq Whisper first — fast, accurate, free.
         if mode in ('auto', 'google', 'groq'):
             t = self._transcribe_groq(pcm)
             if t:
+                self._stt_used = 'groq'
                 return t
         # Google (secondary online fallback)
         if mode in ('auto', 'google') and SR_AVAILABLE and self.recognizer:
@@ -345,6 +352,7 @@ class SpeechRecognitionModule:
                 audio = sr.AudioData(pcm, 16000, 2)
                 text = self.recognizer.recognize_google(audio, language=self.stt_language)
                 if text:
+                    self._stt_used = 'google'
                     return text.strip()
             except Exception as exc:
                 if mode == 'google':
@@ -353,6 +361,7 @@ class SpeechRecognitionModule:
                 self.logger.info("Google STT unavailable, trying offline Vosk: %s", exc)
         # Vosk offline fallback
         if mode in ('auto', 'vosk', 'groq', 'google'):
+            self._stt_used = 'vosk'
             return self._transcribe_vosk(pcm)
         return None
 

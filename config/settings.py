@@ -390,6 +390,7 @@ class SecurityConfig:
     liveness_decide_after_s: float = 15.0   # tracked this long with no blink = not live
     liveness_enroll_wait_s: float = 8.0     # learn_face waits this long for a blink
     liveness_blinks_needed: int = 1         # blinks that prove a real person (kept while in view)
+    liveness_remember_s: float = 300.0      # a known person who blinked stays proven this long
 
 
 @dataclass

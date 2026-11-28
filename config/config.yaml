@@ -409,6 +409,8 @@ security:
   liveness_decide_after_s: 15    # face watched this long with no blink = not live (photo)
   liveness_enroll_wait_s: 8      # enrolment waits this long for a blink, then refuses
   liveness_blinks_needed: 1      # blinks that prove a real person; stays proven while in view
+  liveness_remember_s: 300       # a KNOWN person who blinked stays proven this long, even if
+                                 # their face is lost and found again (a card held to the face)
   # Seconds Stella keeps trusting who she saw (so she doesn't ask your name again
   # 8s after glancing at you). Higher bridges sparse face detection.
   identity_memory_seconds: 60
