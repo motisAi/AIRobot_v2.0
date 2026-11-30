@@ -52,6 +52,42 @@ sys.path.append(str(Path(__file__).parent.parent.parent))
 from config.settings import config, model_config, hardware_config, behavior_config
 
 
+def shout(text: str, device: Optional[str] = None, logger=None) -> bool:
+    """Shout `text`: espeak-ng as a harsh voice (not Stella's calm one), normalised
+    and overdriven with sox, played with aplay. The guard alarm's voice, and her
+    "Moti! Orr insulted me!". Blocking; True if it played."""
+    import subprocess
+    wav = loud = None
+    try:
+        fd, wav = tempfile.mkstemp(suffix='.wav')
+        os.close(fd)
+        # -a 200 max amplitude, fast, low/angry pitch
+        subprocess.run(['espeak-ng', '-a', '200', '-s', '175', '-p', '15',
+                        '-w', wav, text], capture_output=True, timeout=10)
+        loud = wav + '.loud.wav'
+        r = subprocess.run(['sox', wav, loud, 'gain', '-n', '-0.1', 'vol', '4.0'],
+                           capture_output=True, timeout=10)  # normalize + overdrive
+        play = loud if (r.returncode == 0 and os.path.exists(loud)) else wav
+        # Try the pinned device, then ALSA default, then plain — HDMI can
+        # report a spurious "busy", so fall through until one plays.
+        for d in (device, 'default', None):
+            c = ['aplay', '-q'] + (['-D', d] if d else []) + [play]
+            if subprocess.run(c, capture_output=True, timeout=12).returncode == 0:
+                return True
+        return False
+    except Exception as exc:
+        if logger:
+            logger.warning("shout failed: %s", exc)
+        return False
+    finally:
+        for f in (wav, loud):
+            if f:
+                try:
+                    os.unlink(f)
+                except Exception:
+                    pass
+
+
 class TextToSpeechModule:
     """
     Text-to-Speech system using Coqui TTS or pyttsx3.
@@ -805,6 +841,14 @@ class TextToSpeechModule:
         except Exception:
             return getattr(self, 'volume', 1.0)
         return self.set_volume(getattr(self, 'volume', 1.0) * ratio)
+
+    def shout(self, text: str) -> bool:
+        """Say `text` in her shouting voice (the guard alarm's). Blocking."""
+        self.speaking = True
+        try:
+            return shout(text, self.alsa_device, self.logger)
+        finally:
+            self.speaking = False
 
     def _play_audio(self, audio_file: str):
         """

@@ -70,7 +70,7 @@ def _done_test(cmd: str):
     if w[0] in ("j", "osc") and len(w) > 1 and w[1].isdigit() and int(w[1]) >= 5:
         tag = f"(ch{w[1]}) at"
         return lambda line: tag in line
-    if w[0] in ("hello", "open", "fist"):
+    if w[0] in ("hello", "open", "fist", "middle", "middlehold"):
         return lambda line: line == w[0]
     return None
 
@@ -96,6 +96,7 @@ class Hand:
         self._last_handshake = 0.0
         self._mirroring = False      # "copy my hand": wrist held up, other arm moves wait
         self._mirror_lifted = False
+        self._finger_up = False      # middle finger held up with the wrist lifted, until "rest"
         if self._link is None and self.enabled:
             self._connect()
 
@@ -168,6 +169,10 @@ class Hand:
             return self.wave()
         if cmd == "handshake":
             return self.handshake()
+        if cmd in ("middle", "middlehold"):
+            return self.middle_finger(hold=(cmd == "middlehold"))
+        if cmd == "fist" and self._finger_up:     # "rest" after a held middle finger: arm home
+            return self.lower_finger()
         if self._busy:
             logger.info("arm routine running - gesture %s skipped", cmd)
             return False
@@ -243,6 +248,23 @@ class Hand:
         if self._start_routine("wave", self._arm_ready() + [f"j 6 {WRIST_UP}", "hello", "home"]):
             return True
         return False if (self._busy or self._mirroring) else self.send("hello")
+
+    def middle_finger(self, hold: bool = False) -> bool:
+        """Insult reply: wrist all the way up toward the person (as in the wave) so
+        they actually see it, middle finger up 3 s, then home. hold=True keeps it
+        up (wrist lifted) until rest/lower. Fingers only when the arm can't move."""
+        steps = self._arm_ready() + [f"j 6 {WRIST_UP}"] + (["middlehold"] if hold else ["middle", "home"])
+        if self._start_routine("middle finger" + (" hold" if hold else ""), steps):
+            self._finger_up = hold
+            return True
+        return False if (self._busy or self._mirroring) else self.send("middlehold" if hold else "middle")
+
+    def lower_finger(self) -> bool:
+        """Put a held middle finger down: the arm goes home (home grip)."""
+        if self._start_routine("lower finger", ["home"]):
+            self._finger_up = False
+            return True
+        return False if self._busy else self.send("fist")
 
     def mirror_pose(self, on: bool) -> None:
         """'Copy my hand': lift the wrist all the way up (as in the wave) so her hand
@@ -324,7 +346,6 @@ class Hand:
     def fist(self): return self.send("fist")
     def open_hand(self): return self.send("open")
     def thumbs_up(self): return self.send("thumbs")
-    def middle_finger(self): return self.send("middle")
     def count(self, n: int): return self.send(f"count {int(n)}")
 
     def stop(self):

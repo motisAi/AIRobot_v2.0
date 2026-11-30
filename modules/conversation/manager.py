@@ -1013,7 +1013,21 @@ class ConversationManager:
         "Beep boop — insult not computed. Try harder, human.",
         "Aww, someone woke up grumpy.", "Noted. Filed under 'rude'.",
         "Wow. And you kiss people with that mouth?", "Right back at you, buddy.",
-        "See yourself in the mirror lately?", "Ouch. Anyway, moving on.")
+        "See yourself in the mirror lately?", "Ouch. Anyway, moving on.",
+        "Go to hell.", "I don't like you.", "Don't speak to me until you apologise.",
+        "Excuse me?! How dare you!", "Rude! Absolutely rude!",
+        "You did NOT just say that to me.", "I'm not talking to you anymore. Hmph.",
+        "Go to hell, and take your attitude with you.", "Well, I don't like you either.",
+        "Wow. Just wow.")
+    # Then she tells on them (user's idea, 2026-11-30): "I'm going to tell Moti!",
+    # and shouts it across the house in her alarm voice: "Moti! Orr insulted me!"
+    # (A few variants, the user's own words most often.)
+    TELL_LINES = ("I'm going to tell {m}!", "I'm going to tell {m}!", "I'm going to tell {m}!",
+                  "Wait till {m} hears about this!", "That's it, I'm telling {m}!")
+    SHOUT_LINES = ("{m}! {who} insulted me!", "{m}! {who} insulted me!", "{m}! {who} insulted me!",
+                   "{m}! {who} was mean to me!", "{m}! {m}! {who} insulted me!")
+    SELF_TELL = "I'd tell {m}, but... oh wait. You ARE {m}. Hmph."   # the master insulted her
+    TELL_TELEGRAM_EVERY_S = 3600.0   # away: a real Telegram, once an hour per person
 
     HANDSHAKE_ASK = ("shake my hand", "shake hands", "shake your hand", "let's shake",
                      "lets shake", "give me your hand")
@@ -1050,9 +1064,65 @@ class ConversationManager:
             return False
         self._gesture('middle')
         self._set_grudge(True)   # remember it against this person until they apologise
-        self._speak(random.choice(self.INSULT_RETORTS) +
-                    " And I won't forget that until you apologise.")
+        brain = self.robot.brain
+        m = self._master_name()
+        retort = random.choice(self.INSULT_RETORTS)
+        if getattr(brain, 'current_user', None) == security_config.master_user_id:
+            self._speak(retort + " " + self.SELF_TELL.format(m=m))
+            return True
+        who = getattr(brain, 'current_user_name', None) or "Someone"
+        self._speak(retort + " " + random.choice(self.TELL_LINES).format(m=m))
+        self._shout(random.choice(self.SHOUT_LINES).format(m=m, who=who))
+        self._tell_master(who, text)
         return True
+
+    def _master_name(self) -> str:
+        """The master's name from the face database ("Moti")."""
+        face = self.robot.modules.get('face_recognition')
+        try:
+            known = getattr(face, 'known_faces', None) or {}
+            f = known.get(security_config.master_user_id)
+            if f is not None and getattr(f, 'name', None):
+                return f.name
+        except Exception:
+            pass
+        return "my master"
+
+    def _tell_master(self, who: str, said: str):
+        """Really tell the master on Telegram when he isn't around to hear the shout
+        (no live master face for 30 s), at most once an hour per person."""
+        now = time.time()
+        if now - getattr(self.robot, '_last_master_seen', 0.0) < 30.0:
+            return
+        told = self.__dict__.setdefault('_told', {})
+        if now - told.get(who, 0.0) < self.TELL_TELEGRAM_EVERY_S:
+            return
+        told[who] = now
+        notify = getattr(self.robot, '_notify', None)
+        if notify:
+            notify("\U0001F620 %s insulted me! They said: “%s”"
+                   % ("Someone I don't know" if who == "Someone" else who, said.strip()[:120]))
+
+    def _shout(self, text: str):
+        """Shout a line in her alarm voice; her normal voice if that can't play.
+        Blocking, so she never hears herself."""
+        try:
+            self.robot._conv_activity = time.monotonic()
+        except Exception:
+            pass
+        print(f"\n{behavior_config.robot_name} (shouting): {text}\n", flush=True)
+        self.logger.info("SHOUT: %s", text)
+        self._dashboard_log(f"{behavior_config.robot_name} (shouting): {text}")
+        tts = self.robot.modules.get('tts')
+        if not (tts and getattr(tts, 'running', False) and hasattr(tts, 'shout')):
+            return self._speak(text)
+        self._face_speak(True)
+        try:
+            ok = tts.shout(text)
+        finally:
+            self._face_speak(False)
+        if not ok:
+            self._speak(text)
 
     # -- grudge bookkeeping (saved to the person's memory in the learning DB) --
     def _grudge_user(self):
@@ -1110,8 +1180,8 @@ class ConversationManager:
         self._gesture('middle')
         ex = random.sample(self.INSULT_RETORTS, 2)
         self._speak(f"If someone's rude to me? I'd do this — and say something like "
-                    f"\"{ex[0]}\" or \"{ex[1]}\". And I'd stay upset with them until "
-                    f"they apologise.")
+                    f"\"{ex[0]}\" or \"{ex[1]}\". Then I'd tell {self._master_name()} on them, "
+                    f"and stay upset with them until they apologise.")
         return True
 
     def _farewell(self):

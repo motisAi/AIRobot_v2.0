@@ -986,7 +986,7 @@ class AIRobot:
         amplified/distorted via sox and maxed on the output, repeated — meant to
         scare an intruder, not to sound polite.
         """
-        import subprocess, tempfile, os
+        import subprocess
         self.logger.warning("GUARD: alarm authorised — SCREAMING")
         # stop music and push output volume to max where a control exists
         try:
@@ -999,6 +999,7 @@ class AIRobot:
                 subprocess.run(['amixer', 'sset', ctrl, '100%'], capture_output=True, timeout=3)
             except Exception:
                 pass
+        from modules.audio.text_to_speech import shout
         tts = self.modules.get('tts')
         dev = getattr(tts, 'alsa_device', None) if tts else None
         phrases = ["THIEF! GET OUT NOW!",
@@ -1006,33 +1007,7 @@ class AIRobot:
                    "GET AWAY, OR I AM CALLING THE POLICE!",
                    "GET OUT! GET OUT NOW!"]
         for i in range(5):
-            text = phrases[i % len(phrases)]
-            wav = loud = None
-            try:
-                wav = tempfile.NamedTemporaryFile(suffix='.wav', delete=False).name
-                # -a 200 max amplitude, fast, low/angry pitch
-                subprocess.run(['espeak-ng', '-a', '200', '-s', '175', '-p', '15',
-                                '-w', wav, text], capture_output=True, timeout=10)
-                loud = wav + '.loud.wav'
-                r = subprocess.run(['sox', wav, loud, 'gain', '-n', '-0.1', 'vol', '4.0'],
-                                   capture_output=True, timeout=10)  # normalize + overdrive
-                play = loud if (r.returncode == 0 and os.path.exists(loud)) else wav
-                # Try the pinned device, then ALSA default, then plain — HDMI can
-                # report a spurious "busy", so fall through until one plays.
-                for d in (dev, 'default', None):
-                    c = ['aplay', '-q'] + (['-D', d] if d else []) + [play]
-                    if subprocess.run(c, capture_output=True, timeout=12).returncode == 0:
-                        break
-            except Exception as exc:
-                self.logger.warning("scream failed: %s", exc)
-                break
-            finally:
-                for f in (wav, loud):
-                    if f:
-                        try:
-                            os.unlink(f)
-                        except Exception:
-                            pass
+            shout(phrases[i % len(phrases)], dev, self.logger)
     
     def _handle_speak(self, event: RobotEvent):
         """Route speak events to the TTS module."""
