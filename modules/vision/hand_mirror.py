@@ -14,9 +14,11 @@ copied herself. Now the hand is searched in a square around the person's face, c
 from the sharp camera stream, and a hand far bigger than that face (= right in
 front of the lens) is hers and ignored.
 
-How a finger reads: open/closed from how much its three joints bend (3-D, so it
-works at any hand angle), with a dead band in between that keeps the last
-reading; a new pattern is sent only after it was seen twice in a row.
+How a finger reads: how closed it is (0 % .. 100 %) from how much its three
+joints bend, in 3-D so it works at any hand angle; the thumb from how far its tip
+is from the pinky knuckle. She copies part-way bends too (user's wish, 2026-11-30:
+open/closed only looked crude): the values are smoothed, and a finger is re-sent
+only when it moved a real step, so a trembling hand doesn't make her servos twitch.
 """
 
 from __future__ import annotations
@@ -41,16 +43,20 @@ logger = logging.getLogger("HandMirror")
 # landmark ids: MCP, PIP, DIP, TIP of each finger (MediaPipe Hands)
 FINGERS = {"index": (5, 6, 7, 8), "middle": (9, 10, 11, 12),
            "ring": (13, 14, 15, 16), "pinky": (17, 18, 19, 20)}
-MASK_ORDER = ("pinky", "ring", "middle", "index", "thumb")  # the firmware's `set` order
-OPEN_BEND, CLOSED_BEND = 70.0, 110.0    # deg of bend over a finger's 3 joints: < open, > closed
-THUMB_OPEN, THUMB_CLOSED = 1.55, 1.40  # thumb tip -> pinky knuckle, in palm widths (Moti,
-                                        # 2026-11-30: tucked 0.8-1.37, thumbs-up 1.66, open hand 2.3)
+FINGER_ORDER = ("pinky", "ring", "middle", "index", "thumb")  # = the hand's channels 0-4
+# Measured on Moti 2026-11-30: a straight finger bends 15-40 deg over its 3 joints, a
+# fist 150-270; the thumb tip sits 1.8-2.3 palm widths from the pinky knuckle when
+# out, 0.8-1.45 tucked.
+BEND_OPEN, BEND_CLOSED = 30.0, 190.0    # finger bend (deg) = 0 % .. 100 % closed
+THUMB_OUT, THUMB_IN = 1.8, 1.25         # thumb distance (palm widths) = 0 % .. 100 % closed
+SMOOTH = 0.6                            # weight of the newest reading (the rest: the smoothed value)
+STEP = 0.12                             # re-send a finger only when it moved this much of its travel
+SNAP = 0.08                             # this near an end = fully open / closed
 REGION_FACES = 5.0                      # search square = this many face widths
 FACE_KEEP_S = 3.0                       # the hand may hide the face: use its last box this long
 HAND_FACES = 1.3                        # a person's hand is ~1.3x their face width (~2x held out)
 SELF_HAND_FACES = 3.0                   # a hand bigger than this x the face width is her own
 CROP_PX = 320                           # the search square is resized to this (long side)
-CONFIRM_FRAMES = 2                      # same pattern this many frames in a row before sending
 
 
 def _bend(a, b, c) -> float:
@@ -72,6 +78,18 @@ def finger_readings(pts: np.ndarray) -> dict:
     return out
 
 
+def closed_fractions(read: dict) -> dict:
+    """How closed each finger is, 0.0 open .. 1.0 closed, by the hand's channel
+    (0 pinky, 1 ring, 2 middle, 3 index, 4 thumb)."""
+    out = {}
+    for ch, name in enumerate(FINGER_ORDER):
+        v = read[name]
+        c = ((THUMB_OUT - v) / (THUMB_OUT - THUMB_IN) if name == "thumb"
+             else (v - BEND_OPEN) / (BEND_CLOSED - BEND_OPEN))
+        out[ch] = min(1.0, max(0.0, c))
+    return out
+
+
 class HandMirror:
     def __init__(self, camera_manager, hand, fps: float = 5.0,
                  idle_stop: float = 15.0, max_duration: float = 180.0, faces=None):
@@ -84,12 +102,12 @@ class HandMirror:
         self._active = threading.Event()
         self._thread = None
         self._hands = None
-        self._last_mask = None
         self._last_hand = 0.0
         self._started = 0.0
         self._face = None                   # (time, box) of the last face seen
-        self._state = {}                    # finger -> 1 open / 0 closed (kept in the dead band)
-        self._candidate, self._cand_n = None, 0
+        self._smooth = {}                   # channel -> smoothed "how closed" 0..1
+        self._sent = {}                     # channel -> the value last sent to the hand
+        self._last_log = 0.0
 
     @property
     def available(self) -> bool:
@@ -117,8 +135,7 @@ class HandMirror:
                     static_image_mode=False, max_num_hands=2,
                     model_complexity=0,               # lite model = far less CPU
                     min_detection_confidence=0.5, min_tracking_confidence=0.5)
-            self._last_mask = None
-            self._state, self._candidate, self._cand_n = {}, None, 0
+            self._smooth, self._sent = {}, {}
             self._last_hand = time.time()
             self._started = time.time()
             self._active.set()
@@ -218,39 +235,33 @@ class HandMirror:
             return
         self._last_hand = time.time()
         read = finger_readings(best[0])
-        mask = self._mask(read)
-        if mask == self._candidate:
-            self._cand_n += 1
-        else:
-            self._candidate, self._cand_n = mask, 1
-        if self._cand_n >= CONFIRM_FRAMES and mask != self._last_mask:
-            self._last_mask = mask
+        moves = self._moves(closed_fractions(read))
+        if not moves:
+            return
+        now = time.time()
+        if now - self._last_log >= 1.0:              # one line a second is plenty for tuning
+            self._last_log = now
             logger.info("copy %s (bend index %.0f middle %.0f ring %.0f pinky %.0f, thumb %.2f; hand %.0f px)",
-                        mask, read["index"], read["middle"], read["ring"], read["pinky"],
-                        read["thumb"], best[1])
-            try:
-                self.hand.send("set " + mask)
-            except Exception as exc:
-                logger.debug("send failed: %s", exc)
+                        " ".join("%s %d%%" % (FINGER_ORDER[c], round(v * 100)) for c, v in sorted(self._sent.items())),
+                        read["index"], read["middle"], read["ring"], read["pinky"], read["thumb"], best[1])
+        try:
+            self.hand.fingers_to(moves)
+        except Exception as exc:
+            logger.debug("send failed: %s", exc)
 
-    def _mask(self, read: dict) -> str:
-        """5-char mask 'pinky ring middle index thumb', 1 = open. A reading in the
-        dead band between the open and closed limits keeps the finger as it was."""
-        for name in MASK_ORDER:
-            v = read[name]
-            if name == "thumb":
-                is_open, is_closed, mid = v > THUMB_OPEN, v < THUMB_CLOSED, (THUMB_OPEN + THUMB_CLOSED) / 2
-                guess = v >= mid
-            else:
-                is_open, is_closed, mid = v < OPEN_BEND, v > CLOSED_BEND, (OPEN_BEND + CLOSED_BEND) / 2
-                guess = v <= mid
-            if is_open:
-                self._state[name] = 1
-            elif is_closed:
-                self._state[name] = 0
-            elif name not in self._state:
-                self._state[name] = 1 if guess else 0
-        return "".join(str(self._state[n]) for n in MASK_ORDER)
+    def _moves(self, closed: dict) -> dict:
+        """Smooth each finger's reading and return the fingers that moved a real step
+        since they were last sent ({channel: how closed}); near an end = that end."""
+        moves = {}
+        for ch, c in closed.items():
+            prev = self._smooth.get(ch)
+            v = c if prev is None else SMOOTH * c + (1.0 - SMOOTH) * prev
+            self._smooth[ch] = v
+            v = 0.0 if v < SNAP else 1.0 if v > 1.0 - SNAP else v
+            if ch not in self._sent or abs(v - self._sent[ch]) >= STEP or \
+                    (v in (0.0, 1.0) and v != self._sent[ch]):
+                moves[ch] = self._sent[ch] = v
+        return moves
 
     def stop(self):
         self._active.clear()

@@ -54,6 +54,10 @@ NO_WAVE_AFTER_SHAKE = 20.0                        # s: a wave right after a hand
 WRIST_SHAKE = "osc 6 100 700 4"                   # the shake is done by the wrist (the elbow overloads)
 STEP_TIMEOUT = 30.0                               # s without a step's done line -> stop the routine
 ARM_SPEED = 6                                     # firmware `spd` (us per 20 ms tick; wrist x1.8, shoulder x0.8)
+# fingers ch0-4 = pinky ring middle index thumb; must match OPEN_US / CLOSE_US in servos.cpp
+FINGER_OPEN_US = (1500, 1500, 1500, 1500, 2000)
+FINGER_CLOSE_US = (2600, 2600, 2600, 2600, 500)
+FINGER_GAP_S = 0.03                               # the firmware starts one finger move per 20 ms tick
 
 
 def _done_test(cmd: str):
@@ -302,6 +306,19 @@ class Hand:
     def stop_arm(self):
         """Stop a running routine after its current step (the arm keeps holding)."""
         self._abort = True
+
+    def fingers_to(self, closed: dict) -> None:
+        """Move single fingers part-way: {channel: 0.0 open .. 1.0 closed}. One `m`
+        per finger, FINGER_GAP_S apart: the firmware reads every waiting line at once
+        but starts a finger move only on its 20 ms tick, so a newer `m` sent before
+        that tick replaced the older one. (The firmware still keeps the thumb open
+        while the arm rests at home.)"""
+        for i, ch in enumerate(sorted(closed)):
+            if i:
+                time.sleep(FINGER_GAP_S)
+            c = min(1.0, max(0.0, float(closed[ch])))
+            us = round(FINGER_OPEN_US[ch] + (FINGER_CLOSE_US[ch] - FINGER_OPEN_US[ch]) * c)
+            self.send(f"m {ch} {us}")
 
     # convenience wrappers
     def fist(self): return self.send("fist")
