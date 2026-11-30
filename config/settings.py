@@ -220,6 +220,14 @@ class HardwareConfig:
     eyes_invert_x: bool = False   # true if she looks the wrong way left/right
     eyes_invert_y: bool = False
 
+    # 360° LiDAR: COIN-D6 on its own CH340 USB-serial module (parts_used/coin_d6.py).
+    # Use the /dev/serial/by-path name (= the USB socket): the hand's ESP32 has the
+    # same CH340 chip, so both get the same by-id name.
+    lidar_enabled: bool = False
+    lidar_serial: str = ""
+    lidar_baud: int = 230400
+    lidar_front_deg: float = 0.0  # the LiDAR angle that points where the camera looks
+
     # Microphone Settings
     microphone_device_index: Optional[int] = None  # None = default device
     microphone_channels: int = 1

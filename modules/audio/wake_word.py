@@ -359,8 +359,9 @@ class WakeWordModule:
                 # Match ONLY on FINAL results, never partials: partials are
                 # unstable and fired constant false wakes on TV/ambient speech.
                 if rec.AcceptWaveform(frame):
-                    if self._result_wakes(_json.loads(rec.Result())):
-                        self._emit_detection(confidence=0.9, method="vosk")
+                    kind = self._result_wakes(_json.loads(rec.Result()))
+                    if kind:
+                        self._emit_detection(confidence=0.9, method="vosk", long_word=(kind == "long"))
                         rec = self._new_recognizer(TARGET_RATE)  # reset
                         time.sleep(1.2)
                 else:
@@ -383,35 +384,43 @@ class WakeWordModule:
         rec.SetWords(True)                       # per-word confidence + timing
         return rec
 
-    def _result_wakes(self, res: dict) -> bool:
-        """Log what the wake mic heard; True if it is a wake phrase."""
+    def _result_wakes(self, res: dict) -> Optional[str]:
+        """Log what the wake mic heard. Returns "wake" for a wake phrase, "long"
+        for one whose first word is stretched (see below), else None."""
         if not self.use_grammar:
             text = res.get("text", "")
             if text:
                 # visibility: what the wake mic actually hears
                 self.logger.info("wake heard: %r", text[:80])
-            return bool(text) and self._matches_wake(text)
+            return "wake" if text and self._matches_wake(text) else None
         words = [w for w in res.get("result", []) if w.get("word") != "[unk]"]
         wake_words = {x for p in self.wake_phrases for x in p.split()}
         if not any(w["word"] in wake_words for w in words):
-            return False                         # ordinary speech -> "[unk]" / fillers
+            return None                          # ordinary speech -> "[unk]" / fillers
         heard = ["%s %.2f-%.2fs" % (w["word"], w.get("start", 0.0), w.get("end", 0.0)) for w in words]
         for phrase in self.wake_phrases:
             target = phrase.split()
             for i in range(len(words) - len(target) + 1):
                 seg = words[i:i + len(target)]
                 # the phrase's words, in order, each sure enough, said together
-                # (no other speech between "hey" and "stella"), and each word
-                # before the last a real word's length, not noise stretched into
-                # it (the last one may be drawn out: "Stellaaa")
+                # (no other speech between "hey" and "stella")
                 if ([w["word"] for w in seg] == target
                         and min(float(w.get("conf", 0.0)) for w in seg) >= self.min_conf
-                        and all(b["start"] - a["end"] <= 0.6 for a, b in zip(seg, seg[1:]))
-                        and all(w["end"] - w["start"] <= self.max_word_s for w in seg[:-1])):
-                    self.logger.info("wake heard: %s -> wake", heard)
-                    return True
+                        and all(b["start"] - a["end"] <= 0.6 for a, b in zip(seg, seg[1:]))):
+                    # Each word before the last should be a real word's length (the
+                    # last may be drawn out: "Stellaaa"). A longer one = Vosk glued
+                    # other sound to it: noise on 2026-11-25 (a phantom wake), but
+                    # also the room sound before a real "hey" (2026-11-30, 7-17 s
+                    # "hey"s) -> "long": main.py then wakes only for a known face
+                    # whose lips moved.
+                    if all(w["end"] - w["start"] <= self.max_word_s for w in seg[:-1]):
+                        self.logger.info("wake heard: %s -> wake", heard)
+                        return "wake"
+                    self.logger.info("wake heard: %s -> wake only for a known face (long '%s')",
+                                     heard, seg[0]["word"])
+                    return "long"
         self.logger.info("wake heard: %s -> no wake", heard)
-        return False
+        return None
 
     # Vosk's small EN model mis-renders "stella" wildly. These are the tokens it
     # actually produces for it (measured), plus near-spellings. Kept off the most
@@ -601,8 +610,9 @@ class WakeWordModule:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
-    def _emit_detection(self, confidence: float, method: str) -> None:
-        """Notify the robot brain that the wake word was heard."""
+    def _emit_detection(self, confidence: float, method: str, long_word: bool = False) -> None:
+        """Notify the robot brain that the wake word was heard. long_word: its
+        first word came out stretched (main.py then wants a known face's lips)."""
 
         if not self.brain:
             return
@@ -611,7 +621,8 @@ class WakeWordModule:
         event = RobotEvent(
             type='wake_word_detected',
             source='wake_word',
-            data={'confidence': confidence, 'method': method, 'keyword': self.keyword},
+            data={'confidence': confidence, 'method': method, 'keyword': self.keyword,
+                  'long_word': long_word},
             priority=2,
         )
         try:

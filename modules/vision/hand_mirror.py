@@ -4,7 +4,8 @@ Runs MediaPipe Hands in its OWN worker thread (NOT the camera callback thread) s
 it never blocks face‑recognition, the guard, or the wake word. Uses the LITE
 model on a downscaled frame at a few FPS to keep CPU sane, and AUTO‑STOPS when it
 stops seeing a hand (so a forgotten "copy my hand" can't peg the CPU and starve
-the microphone).
+the microphone). While copying, the arm holds the wrist up (as in the wave) so the
+hand faces you; it goes home when copying stops, however it stops.
 """
 
 from __future__ import annotations
@@ -65,6 +66,7 @@ class HandMirror:
     def set_active(self, on: bool) -> bool:
         if not self.available:
             return False
+        was = self.active
         if on:
             if self._hands is None:
                 self._hands = mp.solutions.hands.Hands(
@@ -78,7 +80,18 @@ class HandMirror:
         else:
             self._active.clear()
         logger.info("mirror mode %s", "ON" if on else "OFF")
+        if on != was:
+            self._pose_arm(on)
         return True
+
+    def _pose_arm(self, on: bool):
+        """Wrist up while copying, home after (the hand's own thread does the moving)."""
+        fn = getattr(self.hand, "mirror_pose", None)
+        if fn is not None:
+            try:
+                fn(on)
+            except Exception as exc:
+                logger.debug("arm pose failed: %s", exc)
 
     # -- worker thread ----------------------------------------------------
     def _loop(self):
@@ -90,6 +103,7 @@ class HandMirror:
             if (t0 - self._last_hand > self.idle_stop) or (t0 - self._started > self.max_duration):
                 self._active.clear()
                 logger.info("mirror auto-stopped (no hand / max time)")
+                self._pose_arm(False)
                 continue
             self._process_once()
             time.sleep(max(0.0, self._interval - (time.time() - t0)))

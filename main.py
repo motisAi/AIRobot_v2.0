@@ -532,6 +532,20 @@ class AIRobot:
         except Exception as e:
             self.logger.error("✗ Hand offer init failed: %s", e)
 
+        # --- 360° LiDAR (COIN-D6 on its own USB-serial module): newest turn on demand ---
+        self.lidar = None
+        try:
+            from config.settings import hardware_config as _hw
+            if getattr(_hw, 'lidar_enabled', False):
+                from parts_used.coin_d6 import CoinD6
+                self.lidar = CoinD6(_hw.lidar_serial, baud=_hw.lidar_baud,
+                                    front_deg=_hw.lidar_front_deg)
+                if self.lidar.start():
+                    self.logger.info("✓ LiDAR reader started (%s)", _hw.lidar_serial)
+        except Exception as e:
+            self.logger.error("✗ LiDAR init failed: %s", e)
+            self.lidar = None
+
         # --- RC toy chassis (parts_used/rc_toy.py) — no-op until rc_toy.connected ---
         self.rc_toy = None
         try:
@@ -726,17 +740,26 @@ class AIRobot:
                              'no blink yet' if live is None else 'never blinks: photo?')
         return True
 
+    KNOWN_NEARBY_S = 30.0   # an "Unknown" this soon after a known face is that person turned away
+
     def _handle_face_detected(self, event: RobotEvent):
         """Handle face detection event"""
         face_data = event.data
         face_id = face_data.get('face_id')
         self.logger.debug(f"Face detected: {face_data.get('name', 'Unknown')}")
 
+        # Any recognised face, blink-proven or not, resets the phantom-face streak
+        # and marks someone known as present. On 2026-11-30 Moti's blink was slow
+        # to confirm, this was skipped, and three "Unknown" sightings of him turned
+        # sideways got him a stranger's handshake.
+        if face_id and face_id != 'unknown':
+            self._unknown_streak = 0
+            self._last_known_face = time.time()
+
         # Authenticate if master
         if face_data.get('is_master'):
             if self._not_live(face_data):
                 return
-            self._unknown_streak = 0
             now = time.time()
             gap = now - getattr(self, '_last_master_seen', 0.0)
             self._last_master_seen = now
@@ -781,10 +804,6 @@ class AIRobot:
             ))
             return
 
-        # Reset the phantom-face streak whenever a real known face appears.
-        if face_id and face_id != 'unknown':
-            self._unknown_streak = 0
-
         # GUARD MODE: an unrecognized face triggers a silent snapshot + phone
         # alert. Filter flicker/phantoms (e.g. a face in a painting): require the
         # unknown to persist a few detections, and skip if the master was just seen.
@@ -809,6 +828,8 @@ class AIRobot:
             conv = getattr(self, 'conversation', None)
             if conv is not None and not conv.active:
                 now = time.time()
+                if now - getattr(self, '_last_known_face', 0.0) < self.KNOWN_NEARBY_S:
+                    return      # most likely the known person who was just here
                 # Require the unknown to persist a few detections before waving +
                 # greeting, so a phantom face (wall/painting) can't start a
                 # "we haven't met" session with nobody there.
@@ -1034,20 +1055,26 @@ class AIRobot:
         # No per-event DB writes (detection runs continuously); deliberate
         # object learning happens via the brain's explicit learning path.
     
-    def _lips_moved_recently(self, seconds: float = 4.0) -> bool:
+    def _lips_moved_recently(self, seconds: float = 4.0, known_only: bool = False) -> bool:
         """True if a face in view moved its lips in the last few seconds, i.e.
         the wake word came from a person in front of her, not the TV. True when
         the check can't run (no camera / FaceMesh) or is switched off. While
-        she rests from heat the lip tracking is paused: a face in view will do."""
+        she rests from heat the lip tracking is paused: a face in view will do.
+        known_only (a wake phrase with a stretched "hey"): only a recognised face
+        that is not a 'photo' counts, and never without the check."""
         if not getattr(behavior_config, 'speech_needs_lips', True):
             return True
         face = self.modules.get('face_recognition')
         if face is not None and getattr(self, 'resting', False):
-            return face.faces_seen_within(seconds)
+            return not known_only and face.faces_seen_within(seconds)
         if face is None or not face.lips_available():
-            return True
+            return not known_only
         now = time.time()
         who = face.who_spoke(now - seconds, now, behavior_config.lip_activity_min)
+        if who is not None and known_only and (who['id'] == 'unknown' or who['live'] is False):
+            self.logger.info("Lips moved on %s (live=%s): a stretched 'hey' needs a known, "
+                             "not-photo face", who['name'], who['live'])
+            return False
         if who is not None:
             self.logger.info("Wake word from %s (lips %.3f)", who['name'], who['activity'])
         return who is not None
@@ -1056,9 +1083,15 @@ class AIRobot:
         """Handle wake word detection — start a multi-turn conversation session."""
         if getattr(self, 'conversation', None) and self.conversation.active:
             return  # already conversing
-        if not self._lips_moved_recently():
-            self.logger.info("Wake word ignored — %s", "resting from heat and nobody in view"
-                             if getattr(self, 'resting', False) else "no face in view moved its lips")
+        long_word = bool(event.data.get('long_word'))
+        if not self._lips_moved_recently(known_only=long_word):
+            if getattr(self, 'resting', False):
+                why = "resting from heat and nobody in view"
+            elif long_word:
+                why = "a stretched 'hey' needs a known face moving its lips"
+            else:
+                why = "no face in view moved its lips"
+            self.logger.info("Wake word ignored — %s", why)
             return
         brain = getattr(self, 'brain', None)
         if brain is not None and getattr(brain, 'sleeping', False):
@@ -1628,6 +1661,13 @@ class AIRobot:
             except Exception as e:
                 self.logger.error(f"✗ Error stopping Dashboard: {e}")
         
+        if getattr(self, 'lidar', None):
+            try:
+                self.lidar.stop()
+                self.logger.info("✓ LiDAR stopped")
+            except Exception as e:
+                self.logger.error("✗ Error stopping LiDAR: %s", e)
+
         # Stop shared hardware managers
         try:
             self.camera_manager.stop()

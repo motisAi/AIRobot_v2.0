@@ -90,6 +90,8 @@ class Hand:
         self._busy = False
         self._abort = False
         self._last_handshake = 0.0
+        self._mirroring = False      # "copy my hand": wrist held up, other arm moves wait
+        self._mirror_lifted = False
         if self._link is None and self.enabled:
             self._connect()
 
@@ -213,8 +215,11 @@ class Hand:
         finally:
             self._busy = False
 
-    def _start_routine(self, name, steps) -> bool:
+    def _start_routine(self, name, steps, mirror=False) -> bool:
         if not (self.arm_gestures and self.available and self._link is None):
+            return False
+        if self._mirroring and not mirror:
+            logger.info("copying a hand - %s skipped", name)
             return False
         if self._busy:
             logger.info("arm busy - %s skipped", name)
@@ -233,7 +238,31 @@ class Hand:
             return True                                    # nothing wrong - the handshake was the greeting
         if self._start_routine("wave", self._arm_ready() + [f"j 6 {WRIST_UP}", "hello", "home"]):
             return True
-        return False if self._busy else self.send("hello")
+        return False if (self._busy or self._mirroring) else self.send("hello")
+
+    def mirror_pose(self, on: bool) -> None:
+        """'Copy my hand': lift the wrist all the way up (as in the wave) so her hand
+        faces the person, and hold it there while she copies; on=False sends the arm
+        home. Runs on its own thread and waits for a running routine first (a lift
+        still on its way is stopped so the arm can go home)."""
+        self._mirroring = bool(on)
+
+        def _go():
+            stopped = not on and self._busy
+            if stopped:
+                self._abort = True                         # whatever moves now ends mid-way
+            t0 = time.time()
+            while self._busy and time.time() - t0 < 30.0:
+                time.sleep(0.2)
+            if self._mirroring != on:
+                return                                     # switched again meanwhile
+            if on:
+                self._mirror_lifted = self._start_routine(
+                    "copy-hand lift", self._arm_ready() + [f"j 6 {WRIST_UP}"], mirror=True)
+            elif self._mirror_lifted or stopped:
+                self._mirror_lifted = False
+                self._start_routine("copy-hand home", ["home"], mirror=True)
+        threading.Thread(target=_go, daemon=True, name="arm-mirror").start()
 
     def offer_handshake(self) -> bool:
         """Reach to the handshake point (palm sideways, hand opening on the way) and

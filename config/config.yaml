@@ -121,9 +121,11 @@ web_search:
 # stop the service before re-flashing the ESP32.
 hand:
   enabled: true                  # set true after flashing the ESP32 hand firmware
-  # By-id glob, not /dev/ttyACMn: the S3's CH343 bridge is "usb-1a86_*"; the eyes'
-  # ESP32-C3 (native USB, "usb-Espressif_*") took ttyACM0 the day it was plugged in.
-  serial_port: "/dev/serial/by-id/usb-1a86_*"
+  # Pinned by USB SOCKET (by-path), not by-id: the LiDAR's module (2026-11-30) has
+  # the same CH340 chip as this ESP32, so both get the same by-id name and a restart
+  # could open the LiDAR as the hand. Keep the ESP32 in this Pi socket (the LiDAR
+  # is on the USB hub).
+  serial_port: "/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1:1.0-port0"
   baud: 115200
   wave_on_greeting: true         # wave hello when she greets someone
   wave_on_goodbye: true          # wave when she says goodbye
@@ -231,12 +233,21 @@ hardware:
   # sharing an eyes link — set eyes_enabled true again only when the eyes work AND
   # eyes_serial points at the SAME port the combined firmware uses.
   eyes_enabled: false
-  # Combined firmware currently builds for the CH343/UART port (usb-1a86), so if
-  # eyes are re-enabled, point this at that same port (not usb-Espressif).
-  eyes_serial: "/dev/serial/by-id/usb-1a86_*"
+  # The combined firmware talks over the board's CH340 port, so if the eyes are
+  # re-enabled this must be the SAME port as hand.serial_port (pinned by socket).
+  eyes_serial: "/dev/serial/by-path/platform-xhci-hcd.1-usb-0:1:1.0-port0"
   eyes_baud: 115200
   eyes_invert_x: false           # true if she looks the wrong way left/right
   eyes_invert_y: false
+
+  # --- 360° LiDAR (COIN-D6, on its own USB-serial module, plugged into the USB hub) ---
+  # Pinned by USB socket like the hand (same CH340 chip -> same by-id name). It spins
+  # and scans whenever it has power (it ignores the stop command). "lidar" on
+  # Telegram = the nearest thing in each direction.
+  lidar_enabled: true
+  lidar_serial: "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.3:1.0-port0"
+  lidar_baud: 230400
+  lidar_front_deg: 0             # the LiDAR angle that points where her camera looks (set once mounted)
 
   # --- microphones: TWO mics, TWO roles, TWO different devices (never one shared mic — bug_055) ---
   # WAKE    = the USB dongle "USB PnP Sound Device" (ALSA card id 'Device', by-id usb-C-Media_Electronics_Inc._USB_PnP_Sound_Device*, native 44.1 kHz)

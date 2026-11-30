@@ -326,6 +326,7 @@ class TelegramBridge:
                        "• \"turn on the light\"\n"
                        "• \"remind me in 10 minutes to…\"\n"
                        "• \"guard on\" / \"guard off\" / \"status\"\n"
+                       "• \"lidar\" — the nearest thing around me in each direction\n"
                        "• \"say <something> out loud\" — I speak it on my own speaker\n"
                        "• or just send me a 🎤 voice message — I'll answer in my voice too")
             return
@@ -343,6 +344,10 @@ class TelegramBridge:
                        f"guard: {'ON' if brain.guard_mode else 'off'} · "
                        f"master (you): {self._master_name()} · "
                        f"camera sees: {getattr(brain, 'current_user_name', None) or 'nobody'}")
+            return
+        if low in ("/lidar", "lidar"):
+            lidar = getattr(self.robot, "lidar", None)
+            self._send(lidar.summary() if lidar is not None else "My LiDAR is switched off.")
             return
 
         engine = self.robot.ai_engine
