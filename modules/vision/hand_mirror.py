@@ -1,0 +1,256 @@
+"""Hand mirror — Stella copies your hand in real time.
+
+Runs MediaPipe Hands in its OWN worker thread (NOT the camera callback thread) so
+it never blocks face‑recognition, the guard, or the wake word. Uses the LITE
+model on a small crop at a few FPS to keep CPU sane, and AUTO‑STOPS when it
+stops seeing a hand (so a forgotten "copy my hand" can't peg the CPU and starve
+the microphone). While copying, the arm holds the wrist up (as in the wave) so the
+hand faces you; it goes home when copying stops, however it stops.
+
+Where it looks (2026-11-30): the whole 1280x720 wide-angle frame shrunk to 320x240
+left a hand at ~1 m only ~11 px wide (fingers misread), and her own robot hand is
+in the camera's view (bottom left; nearer still with the wrist lifted), so she
+copied herself. Now the hand is searched in a square around the person's face, cut
+from the sharp camera stream, and a hand far bigger than that face (= right in
+front of the lens) is hers and ignored.
+
+How a finger reads: open/closed from how much its three joints bend (3-D, so it
+works at any hand angle), with a dead band in between that keeps the last
+reading; a new pattern is sent only after it was seen twice in a row.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import numpy as np
+
+try:
+    import cv2
+    import mediapipe as mp
+    DEPS_OK = True
+except Exception:  # pragma: no cover
+    cv2 = None
+    mp = None
+    DEPS_OK = False
+
+logger = logging.getLogger("HandMirror")
+
+# landmark ids: MCP, PIP, DIP, TIP of each finger (MediaPipe Hands)
+FINGERS = {"index": (5, 6, 7, 8), "middle": (9, 10, 11, 12),
+           "ring": (13, 14, 15, 16), "pinky": (17, 18, 19, 20)}
+MASK_ORDER = ("pinky", "ring", "middle", "index", "thumb")  # the firmware's `set` order
+OPEN_BEND, CLOSED_BEND = 70.0, 110.0    # deg of bend over a finger's 3 joints: < open, > closed
+THUMB_OPEN, THUMB_CLOSED = 1.55, 1.40  # thumb tip -> pinky knuckle, in palm widths (Moti,
+                                        # 2026-11-30: tucked 0.8-1.37, thumbs-up 1.66, open hand 2.3)
+REGION_FACES = 5.0                      # search square = this many face widths
+FACE_KEEP_S = 3.0                       # the hand may hide the face: use its last box this long
+HAND_FACES = 1.3                        # a person's hand is ~1.3x their face width (~2x held out)
+SELF_HAND_FACES = 3.0                   # a hand bigger than this x the face width is her own
+CROP_PX = 320                           # the search square is resized to this (long side)
+CONFIRM_FRAMES = 2                      # same pattern this many frames in a row before sending
+
+
+def _bend(a, b, c) -> float:
+    """How far the joint at b bends (0 = straight), from 3-D points a-b-c."""
+    v1, v2 = a - b, c - b
+    cos = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9))
+    return 180.0 - float(np.degrees(np.arccos(max(-1.0, min(1.0, cos)))))
+
+
+def finger_readings(pts: np.ndarray) -> dict:
+    """Per finger: total bend in degrees over its 3 joints; thumb: tip-to-pinky-
+    knuckle distance in palm widths. pts = 21 x 3 landmarks in pixel units."""
+    out = {}
+    for name, (mcp, pip, dip, tip) in FINGERS.items():
+        out[name] = (_bend(pts[0], pts[mcp], pts[pip]) + _bend(pts[mcp], pts[pip], pts[dip])
+                     + _bend(pts[pip], pts[dip], pts[tip]))
+    palm = float(np.linalg.norm(pts[5] - pts[17])) + 1e-9
+    out["thumb"] = float(np.linalg.norm(pts[4] - pts[17])) / palm
+    return out
+
+
+class HandMirror:
+    def __init__(self, camera_manager, hand, fps: float = 5.0,
+                 idle_stop: float = 15.0, max_duration: float = 180.0, faces=None):
+        self.cm = camera_manager
+        self.hand = hand
+        self.faces = faces                  # callable -> face boxes (x, y, w, h) in frame px
+        self._interval = 1.0 / max(1.0, fps)
+        self.idle_stop = idle_stop          # stop after this long with no hand seen
+        self.max_duration = max_duration    # hard cap, seconds
+        self._active = threading.Event()
+        self._thread = None
+        self._hands = None
+        self._last_mask = None
+        self._last_hand = 0.0
+        self._started = 0.0
+        self._face = None                   # (time, box) of the last face seen
+        self._state = {}                    # finger -> 1 open / 0 closed (kept in the dead band)
+        self._candidate, self._cand_n = None, 0
+
+    @property
+    def available(self) -> bool:
+        return DEPS_OK and self.hand is not None
+
+    @property
+    def active(self) -> bool:
+        return self._active.is_set()
+
+    def start(self):
+        if not DEPS_OK:
+            logger.info("HandMirror disabled (mediapipe/cv2 not available)")
+            return
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="hand_mirror")
+        self._thread.start()
+        logger.info("HandMirror ready (say 'copy my hand' to start)")
+
+    def set_active(self, on: bool) -> bool:
+        if not self.available:
+            return False
+        was = self.active
+        if on:
+            if self._hands is None:
+                self._hands = mp.solutions.hands.Hands(
+                    static_image_mode=False, max_num_hands=2,
+                    model_complexity=0,               # lite model = far less CPU
+                    min_detection_confidence=0.5, min_tracking_confidence=0.5)
+            self._last_mask = None
+            self._state, self._candidate, self._cand_n = {}, None, 0
+            self._last_hand = time.time()
+            self._started = time.time()
+            self._active.set()
+        else:
+            self._active.clear()
+        logger.info("mirror mode %s", "ON" if on else "OFF")
+        if on != was:
+            self._pose_arm(on)
+        return True
+
+    def _pose_arm(self, on: bool):
+        """Wrist up while copying, home after (the hand's own thread does the moving)."""
+        fn = getattr(self.hand, "mirror_pose", None)
+        if fn is not None:
+            try:
+                fn(on)
+            except Exception as exc:
+                logger.debug("arm pose failed: %s", exc)
+
+    # -- worker thread ----------------------------------------------------
+    def _loop(self):
+        while True:
+            if not self._active.is_set():
+                time.sleep(0.2)
+                continue
+            t0 = time.time()
+            if (t0 - self._last_hand > self.idle_stop) or (t0 - self._started > self.max_duration):
+                self._active.clear()
+                logger.info("mirror auto-stopped (no hand / max time)")
+                self._pose_arm(False)
+                continue
+            self._process_once()
+            time.sleep(max(0.0, self._interval - (time.time() - t0)))
+
+    def _region(self, w_img: int, h_img: int):
+        """Where to look, in frame px: (x0, y0, x1, y1, face_width) — a square around
+        the biggest face, reaching down to the chest; the whole frame (face width
+        None) without a face source; None when nobody's face was seen lately."""
+        if self.faces is None:
+            return 0, 0, w_img, h_img, None
+        now = time.time()
+        try:
+            boxes = list(self.faces() or [])
+        except Exception:
+            boxes = []
+        if boxes:
+            self._face = (now, max(boxes, key=lambda b: b[2] * b[3]))
+        elif self._face is None or now - self._face[0] > FACE_KEEP_S:
+            return None
+        x, y, w, h = self._face[1]
+        side = REGION_FACES * w
+        cx, cy = x + w / 2.0, y + h * 0.9          # hands are held at chin/chest height
+        x0, y0 = int(max(0, cx - side / 2)), int(max(0, cy - side / 2))
+        x1, y1 = int(min(w_img, cx + side / 2)), int(min(h_img, cy + side / 2))
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            return None
+        return x0, y0, x1, y1, float(w)
+
+    def _process_once(self):
+        if not getattr(self.hand, "available", False):
+            return
+        f = self.cm.get_latest_frame() if self.cm else None
+        img = getattr(f, "image", None)
+        if img is None:
+            return
+        reg = self._region(img.shape[1], img.shape[0])
+        if reg is None:
+            return
+        x0, y0, x1, y1, face_w = reg
+        src = getattr(f, "hires", None)
+        if src is None:
+            src = img
+        s = src.shape[1] / float(img.shape[1])     # frame px -> sharp-stream px
+        crop = src[int(y0 * s):int(y1 * s), int(x0 * s):int(x1 * s)]
+        k = CROP_PX / float(max(crop.shape[:2]))
+        try:
+            small = cv2.resize(crop, (max(1, int(crop.shape[1] * k)), max(1, int(crop.shape[0] * k))))
+            res = self._hands.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+        except Exception as exc:
+            logger.debug("mediapipe error: %s", exc)
+            return
+        if not res.multi_hand_landmarks:
+            return
+        ch, cw = small.shape[:2]
+        best = None
+        for hl in res.multi_hand_landmarks:
+            pts = np.array([(p.x * cw, p.y * ch, p.z * cw) for p in hl.landmark])
+            size = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))) / (k * s)   # in frame px
+            if face_w and size > SELF_HAND_FACES * face_w:
+                continue                           # right in front of the lens: her own hand
+            # the person's hand: the one nearest a hand's usual size next to that
+            # face (~1.3 face widths); without a face, the biggest
+            score = abs(size - HAND_FACES * face_w) if face_w else -size
+            if best is None or score < best[2]:
+                best = (pts, size, score)
+        if best is None:
+            return
+        self._last_hand = time.time()
+        read = finger_readings(best[0])
+        mask = self._mask(read)
+        if mask == self._candidate:
+            self._cand_n += 1
+        else:
+            self._candidate, self._cand_n = mask, 1
+        if self._cand_n >= CONFIRM_FRAMES and mask != self._last_mask:
+            self._last_mask = mask
+            logger.info("copy %s (bend index %.0f middle %.0f ring %.0f pinky %.0f, thumb %.2f; hand %.0f px)",
+                        mask, read["index"], read["middle"], read["ring"], read["pinky"],
+                        read["thumb"], best[1])
+            try:
+                self.hand.send("set " + mask)
+            except Exception as exc:
+                logger.debug("send failed: %s", exc)
+
+    def _mask(self, read: dict) -> str:
+        """5-char mask 'pinky ring middle index thumb', 1 = open. A reading in the
+        dead band between the open and closed limits keeps the finger as it was."""
+        for name in MASK_ORDER:
+            v = read[name]
+            if name == "thumb":
+                is_open, is_closed, mid = v > THUMB_OPEN, v < THUMB_CLOSED, (THUMB_OPEN + THUMB_CLOSED) / 2
+                guess = v >= mid
+            else:
+                is_open, is_closed, mid = v < OPEN_BEND, v > CLOSED_BEND, (OPEN_BEND + CLOSED_BEND) / 2
+                guess = v <= mid
+            if is_open:
+                self._state[name] = 1
+            elif is_closed:
+                self._state[name] = 0
+            elif name not in self._state:
+                self._state[name] = 1 if guess else 0
+        return "".join(str(self._state[n]) for n in MASK_ORDER)
+
+    def stop(self):
+        self._active.clear()
