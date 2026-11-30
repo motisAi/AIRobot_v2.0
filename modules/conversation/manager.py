@@ -1181,6 +1181,10 @@ class ConversationManager:
         # 2026-11-30). Stopping is safe, so anyone may.
         if hm.active and re.search(r"\b(stop|enough|done)\b", t):
             stop = True
+        # ...and "copying my hand" while already copying is a "stop copying" that
+        # lost its first word (twice on 2026-11-30): there's no other reason to ask.
+        if hm.active and "copying" in t:
+            stop = True
         if stop:
             hm.set_active(False)
             self._speak("Okay, I'll stop copying your hand.")

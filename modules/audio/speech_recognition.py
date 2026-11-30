@@ -58,6 +58,7 @@ from core.robot_brain import RobotEvent
 
 # behavior.language -> Google STT BCP-47 code
 _STT_LANG = {"en": "en-US", "he": "he-IL"}
+PRE_ROLL_S = 0.4      # sound kept from before speech is detected (soft first words)
 
 
 class SpeechRecognitionModule:
@@ -178,6 +179,11 @@ class SpeechRecognitionModule:
 
         in_frame = int(rate * frame_ms / 1000)
         voiced: List[bytes] = []
+        # The last ~0.4 s before speech is detected goes in front of the sentence:
+        # a soft start ("s" of "stop") only trips the detector late, and "stop
+        # copying my hand" reached speech-to-text as "copying my hand" (2026-11-30).
+        from collections import deque
+        pre_roll: deque = deque(maxlen=max(1, int(PRE_ROLL_S * 1000 / frame_ms)))
         started = False
         t0 = time.time()
         t_start = t0
@@ -205,10 +211,13 @@ class SpeechRecognitionModule:
                 if not started:
                     if speech:
                         started = True
-                        t_start = time.time() - frame_ms / 1000.0
+                        t_start = time.time() - (len(pre_roll) + 1) * frame_ms / 1000.0
+                        voiced.extend(pre_roll)
                         voiced.append(frame16)
                     elif time.time() - t0 > start_timeout:
                         return None  # user never spoke
+                    else:
+                        pre_roll.append(frame16)
                 else:
                     voiced.append(frame16)
                     silence = 0.0 if speech else silence + frame_ms / 1000.0

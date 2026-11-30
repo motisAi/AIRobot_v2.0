@@ -17,8 +17,9 @@ front of the lens) is hers and ignored.
 How a finger reads: how closed it is (0 % .. 100 %) from how much its three
 joints bend, in 3-D so it works at any hand angle; the thumb from how far its tip
 is from the pinky knuckle. She copies part-way bends too (user's wish, 2026-11-30:
-open/closed only looked crude): the values are smoothed, and a finger is re-sent
-only when it moved a real step, so a trembling hand doesn't make her servos twitch.
+open/closed only looked crude). Against flicker: she sticks to the one hand she is
+copying, each finger is the middle of its last 5 readings (one wrong frame can't
+move it), smoothed, and re-sent only when it moved a real step.
 """
 
 from __future__ import annotations
@@ -47,15 +48,18 @@ FINGER_ORDER = ("pinky", "ring", "middle", "index", "thumb")  # = the hand's cha
 # Measured on Moti 2026-11-30: a straight finger bends 15-40 deg over its 3 joints, a
 # fist 150-270; the thumb tip sits 1.8-2.3 palm widths from the pinky knuckle when
 # out, 0.8-1.45 tucked.
-BEND_OPEN, BEND_CLOSED = 30.0, 190.0    # finger bend (deg) = 0 % .. 100 % closed
+BEND_OPEN, BEND_CLOSED = 30.0, 170.0    # finger bend (deg) = 0 % .. 100 % closed (folded: 141-280)
 THUMB_OUT, THUMB_IN = 1.8, 1.25         # thumb distance (palm widths) = 0 % .. 100 % closed
-SMOOTH = 0.6                            # weight of the newest reading (the rest: the smoothed value)
+MEDIAN_OF = 5                           # each finger = the middle of its last 5 readings: one
+                                        # wrong frame (the thumb flipped 1.2 <-> 2.1) can't move it
+SMOOTH = 0.7                            # weight of the newest (median) value vs the smoothed one
 STEP = 0.12                             # re-send a finger only when it moved this much of its travel
 SNAP = 0.08                             # this near an end = fully open / closed
 REGION_FACES = 5.0                      # search square = this many face widths
 FACE_KEEP_S = 3.0                       # the hand may hide the face: use its last box this long
-HAND_FACES = 1.3                        # a person's hand is ~1.3x their face width (~2x held out)
 SELF_HAND_FACES = 3.0                   # a hand bigger than this x the face width is her own
+TRACK_FACES = 1.0                       # keep following the hand whose wrist is within this many
+TRACK_KEEP_S = 1.0                      # face widths of the last one, seen in the last second
 CROP_PX = 320                           # the search square is resized to this (long side)
 
 
@@ -91,7 +95,7 @@ def closed_fractions(read: dict) -> dict:
 
 
 class HandMirror:
-    def __init__(self, camera_manager, hand, fps: float = 5.0,
+    def __init__(self, camera_manager, hand, fps: float = 8.0,
                  idle_stop: float = 15.0, max_duration: float = 180.0, faces=None):
         self.cm = camera_manager
         self.hand = hand
@@ -107,6 +111,8 @@ class HandMirror:
         self._face = None                   # (time, box) of the last face seen
         self._smooth = {}                   # channel -> smoothed "how closed" 0..1
         self._sent = {}                     # channel -> the value last sent to the hand
+        self._hist = {}                     # channel -> its last MEDIAN_OF raw readings
+        self._track = None                  # (time, wrist x, y in frame px) of the hand being copied
         self._last_log = 0.0
 
     @property
@@ -135,7 +141,7 @@ class HandMirror:
                     static_image_mode=False, max_num_hands=2,
                     model_complexity=0,               # lite model = far less CPU
                     min_detection_confidence=0.5, min_tracking_confidence=0.5)
-            self._smooth, self._sent = {}, {}
+            self._smooth, self._sent, self._hist, self._track = {}, {}, {}, None
             self._last_hand = time.time()
             self._started = time.time()
             self._active.set()
@@ -220,17 +226,16 @@ class HandMirror:
         if not res.multi_hand_landmarks:
             return
         ch, cw = small.shape[:2]
-        best = None
+        hands = []                                 # (landmarks, size px, wrist x, y) in frame px
         for hl in res.multi_hand_landmarks:
             pts = np.array([(p.x * cw, p.y * ch, p.z * cw) for p in hl.landmark])
-            size = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))) / (k * s)   # in frame px
+            size = float(max(np.ptp(pts[:, 0]), np.ptp(pts[:, 1]))) / (k * s)
             if face_w and size > SELF_HAND_FACES * face_w:
                 continue                           # right in front of the lens: her own hand
-            # the person's hand: the one nearest a hand's usual size next to that
-            # face (~1.3 face widths); without a face, the biggest
-            score = abs(size - HAND_FACES * face_w) if face_w else -size
-            if best is None or score < best[2]:
-                best = (pts, size, score)
+            hands.append((pts, size, x0 + pts[0, 0] / (k * s), y0 + pts[0, 1] / (k * s)))
+        if not hands:
+            return
+        best = self._pick(hands, face_w or 100.0)
         if best is None:
             return
         self._last_hand = time.time()
@@ -241,19 +246,45 @@ class HandMirror:
         now = time.time()
         if now - self._last_log >= 1.0:              # one line a second is plenty for tuning
             self._last_log = now
-            logger.info("copy %s (bend index %.0f middle %.0f ring %.0f pinky %.0f, thumb %.2f; hand %.0f px)",
+            logger.info("copy %s (bend index %.0f middle %.0f ring %.0f pinky %.0f, thumb %.2f; "
+                        "hand %.0f px at %.0f,%.0f, %d in view)",
                         " ".join("%s %d%%" % (FINGER_ORDER[c], round(v * 100)) for c, v in sorted(self._sent.items())),
-                        read["index"], read["middle"], read["ring"], read["pinky"], read["thumb"], best[1])
+                        read["index"], read["middle"], read["ring"], read["pinky"], read["thumb"],
+                        best[1], best[2], best[3], len(hands))
         try:
             self.hand.fingers_to(moves)
         except Exception as exc:
             logger.debug("send failed: %s", exc)
 
+    def _pick(self, hands: list, face_w: float):
+        """The hand to copy: the one being copied already (its wrist within a face
+        width of where it was); None while it was seen in the last second but not
+        in this frame (wait for it, don't jump); else the biggest. On 2026-11-30
+        two hands in view (a big pointing one, a small fist) took turns and her
+        index finger went up and down."""
+        now = time.time()
+        if self._track and now - self._track[0] < TRACK_KEEP_S:
+            near = min(hands, key=lambda h: (h[2] - self._track[1]) ** 2 + (h[3] - self._track[2]) ** 2)
+            if ((near[2] - self._track[1]) ** 2 + (near[3] - self._track[2]) ** 2) ** 0.5 <= TRACK_FACES * face_w:
+                self._track = (now, near[2], near[3])
+                return near
+            return None
+        best = max(hands, key=lambda h: h[1])
+        if self._track is not None:
+            self._hist = {}                        # a different hand: its readings start fresh
+        self._track = (now, best[2], best[3])
+        return best
+
     def _moves(self, closed: dict) -> dict:
-        """Smooth each finger's reading and return the fingers that moved a real step
-        since they were last sent ({channel: how closed}); near an end = that end."""
+        """Median of each finger's last readings, smoothed; return the fingers that
+        moved a real step since they were last sent ({channel: how closed}); near
+        an end = that end."""
         moves = {}
-        for ch, c in closed.items():
+        for ch, raw in closed.items():
+            h = self._hist.setdefault(ch, [])
+            h.append(raw)
+            del h[:-MEDIAN_OF]
+            c = float(np.median(h))
             prev = self._smooth.get(ch)
             v = c if prev is None else SMOOTH * c + (1.0 - SMOOTH) * prev
             self._smooth[ch] = v
