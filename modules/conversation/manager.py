@@ -218,6 +218,10 @@ class ConversationManager:
                 self._speak(opener)
             elif not recent_onsight:
                 self._speak(cfg.greeting.format(name=self._name_suffix()))
+            else:
+                # Welcomed moments ago: a short answer instead of a second greeting.
+                # Silence here left Moti not knowing she was listening (2026-11-30).
+                self._speak("Yes%s?" % self._name_suffix())
 
             wrapped = False
             while self.robot.running and not self._stop.is_set():

@@ -43,7 +43,8 @@ FINGERS = {"index": (5, 6, 7, 8), "middle": (9, 10, 11, 12),
            "ring": (13, 14, 15, 16), "pinky": (17, 18, 19, 20)}
 MASK_ORDER = ("pinky", "ring", "middle", "index", "thumb")  # the firmware's `set` order
 OPEN_BEND, CLOSED_BEND = 70.0, 110.0    # deg of bend over a finger's 3 joints: < open, > closed
-THUMB_OPEN, THUMB_CLOSED = 1.35, 1.15   # thumb tip -> pinky knuckle, in palm widths
+THUMB_OPEN, THUMB_CLOSED = 1.55, 1.40  # thumb tip -> pinky knuckle, in palm widths (Moti,
+                                        # 2026-11-30: tucked 0.8-1.37, thumbs-up 1.66, open hand 2.3)
 REGION_FACES = 5.0                      # search square = this many face widths
 FACE_KEEP_S = 3.0                       # the hand may hide the face: use its last box this long
 HAND_FACES = 1.3                        # a person's hand is ~1.3x their face width (~2x held out)
