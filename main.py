@@ -506,7 +506,10 @@ class AIRobot:
         try:
             if self.hand is not None:   # watchdog keeps the serial healthy
                 from modules.vision.hand_mirror import HandMirror
-                self.hand_mirror = HandMirror(self.camera_manager, self.hand)
+                _fm = self.modules.get('face_recognition')
+                self.hand_mirror = HandMirror(   # looks for your hand around your face
+                    self.camera_manager, self.hand,
+                    faces=(lambda: getattr(_fm, 'face_locations', None)) if _fm is not None else None)
                 self.hand_mirror.start()
                 self.logger.info("✓ Hand mirror ready" if self.hand_mirror.available
                                  else "Hand mirror off (mediapipe not available)")
@@ -621,6 +624,7 @@ class AIRobot:
                     learning_db=self.learning_db,
                     robot_name=behavior_config.robot_name,
                     ai_engine=self.ai_engine,
+                    lidar=lambda: getattr(self, 'lidar', None),   # the /lidar live view
                 )
                 self.dashboard.start()
                 self.logger.info("✓ Web Dashboard at http://0.0.0.0:5000")
@@ -1062,6 +1066,7 @@ class AIRobot:
         she rests from heat the lip tracking is paused: a face in view will do.
         known_only (a wake phrase with a stretched "hey"): only a recognised face
         that is not a 'photo' counts, and never without the check."""
+        self._wake_speaker = None
         if not getattr(behavior_config, 'speech_needs_lips', True):
             return True
         face = self.modules.get('face_recognition')
@@ -1071,6 +1076,7 @@ class AIRobot:
             return not known_only
         now = time.time()
         who = face.who_spoke(now - seconds, now, behavior_config.lip_activity_min)
+        self._wake_speaker = who                 # the session opens as this person
         if who is not None and known_only and (who['id'] == 'unknown' or who['live'] is False):
             self.logger.info("Lips moved on %s (live=%s): a stretched 'hey' needs a known, "
                              "not-photo face", who['name'], who['live'])
@@ -1106,12 +1112,13 @@ class AIRobot:
             ]
             brain.sleeping = False
             self.logger.info("Wake word — waking from sleep")
-            self.conversation.start_session(opener=random.choice(wake_lines))
+            self.conversation.start_session(opener=random.choice(wake_lines),
+                                            speaker=getattr(self, '_wake_speaker', None))
             return
         self.logger.info("Wake word detected — starting conversation session")
         # The ConversationManager pauses the wake mic, greets, and runs the
         # command-mic dialogue loop until the conversation ends.
-        self.conversation.start_session()
+        self.conversation.start_session(speaker=getattr(self, '_wake_speaker', None))
     
     def _handle_speech(self, event: RobotEvent):
         """Handle recognized speech"""

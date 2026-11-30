@@ -79,6 +79,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <header>
   <div class="dot" id="alive"></div>
   <h1>{{ name }}</h1>
+  <a href="/lidar" style="margin-left:auto; color:#4fc3f7; text-decoration:none; font-size:.9rem;">LiDAR view →</a>
 </header>
 <div class="grid">
 
@@ -237,11 +238,13 @@ class WebDashboard:
         host: str = "0.0.0.0",
         port: int = 5000,
         ai_engine=None,
+        lidar=None,
     ):
         self.camera_manager = camera_manager
         self.brain = brain
         self.learning_db = learning_db
         self.ai_engine = ai_engine
+        self.lidar = lidar          # callable -> the CoinD6 reader (or None)
         self.robot_name = robot_name
         self.host = host
         self.port = port
@@ -324,6 +327,26 @@ class WebDashboard:
             except Exception as exc:
                 logger.error("dashboard chat failed: %s", exc)
                 return jsonify({"error": str(exc)}), 500
+
+        @app.route("/lidar")
+        def lidar_page():
+            from modules.web.lidar_page import LIDAR_PAGE
+            return LIDAR_PAGE.replace("{{ name }}", self.robot_name)
+
+        @app.route("/api/lidar")
+        def api_lidar():
+            """The newest LiDAR turn: points = [angle_deg (her front = 0, clockwise),
+            distance_m (0 = no echo), echo strength]."""
+            lid = self.lidar() if callable(self.lidar) else None
+            if lid is None:
+                return jsonify({"ok": False, "error": "the LiDAR is switched off"})
+            s, st = lid.scan(), lid.status()
+            if s is None or not lid.available:
+                return jsonify({"ok": False, "error": "no scan from the LiDAR", "status": st})
+            t, ang, dist, inten = s
+            pts = np.column_stack((np.round(ang, 1), np.round(dist, 3), inten)).tolist()
+            return jsonify({"ok": True, "age": round(time.time() - t, 3),
+                            "front_deg": lid.front_deg, "status": st, "points": pts})
 
         @app.route("/api/wifi/scan")
         def api_wifi_scan():

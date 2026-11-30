@@ -41,19 +41,21 @@ class ConversationManager:
     def active(self) -> bool:
         return self._active
 
-    def start_session(self, opener: str = None, on_sight: bool = False):
+    def start_session(self, opener: str = None, on_sight: bool = False, speaker: dict = None):
         """Begin a conversation (wake word, or a proactive on-sight greeting).
 
         opener: if given, Stella speaks this line instead of the generic
         greeting -- used for emotion-aware openers ("You look happy, what's up?").
         on_sight: an on-sight welcome -- she listens only `greet_listen` seconds
         for a reply (no wake word needed) and ends quietly if nobody answers.
+        speaker: the face whose lips said the wake word (who_spoke), if known.
         """
         if self._active:
             return
         self._active = True
         self._opener = opener
         self._on_sight = on_sight
+        self._wake_speaker = speaker
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="conversation", daemon=True)
         self._thread.start()
@@ -781,6 +783,15 @@ class ConversationManager:
         claim to know someone she can't currently see, and saves data correctly."""
         import time as _t
         brain = self.robot.brain
+        # The face whose lips said the wake word, if known and blink-proven: on
+        # 2026-11-30 Moti blinked 2 s before "hey Stella", before any face event
+        # had set him as the user, and she greeted him as a stranger.
+        who, self._wake_speaker = getattr(self, '_wake_speaker', None), None
+        if who and who.get('id') != 'unknown' and who.get('live') is True:
+            self._set_speaker(who)
+            self.logger.info("Identity: %s (master=%s, lips that said the wake word)",
+                             who['name'], brain.master_mode)
+            return
         window = float(getattr(security_config, 'identity_memory_seconds', 60.0))
         recent = (_t.time() - getattr(brain, 'last_face_time', 0)) < window
         if recent and getattr(brain, 'current_user', None):
