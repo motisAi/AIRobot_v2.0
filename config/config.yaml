@@ -244,7 +244,9 @@ hardware:
   # Pinned by USB socket like the hand (same CH340 chip -> same by-id name). It spins
   # and scans whenever it has power (it ignores the stop command). "lidar" on
   # Telegram = the nearest thing in each direction.
-  lidar_enabled: true
+  # Unplugged 2026-11-30 until she gets her wheels: set true again when it is back
+  # (on the hub; the hand's ESP32 stays in its Pi socket).
+  lidar_enabled: false
   lidar_serial: "/dev/serial/by-path/platform-xhci-hcd.0-usb-0:1.3:1.0-port0"
   lidar_baud: 230400
   lidar_front_deg: 0             # the LiDAR angle that points where her camera looks (set once mounted)

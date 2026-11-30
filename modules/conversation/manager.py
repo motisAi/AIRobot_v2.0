@@ -1172,11 +1172,16 @@ class ConversationManager:
         hm = getattr(self.robot, 'hand_mirror', None)
         if hm is None or not getattr(hm, 'available', False):
             return False
-        if any(k in t for k in ("stop copying", "stop mirroring", "stop imitating",
-                                "stop the mirror", "stop following", "stop copy",
-                                "you can stop", "stop doing that")):
-            if not self._is_master():
-                return self._deny_master()
+        import re
+        stop = any(k in t for k in ("stop copying", "stop mirroring", "stop imitating",
+                                    "stop the mirror", "stop following", "stop copy",
+                                    "you can stop", "stop doing that"))
+        # While copying, any "stop" / "enough" / "done" ends it: speech-to-text mangles
+        # the rest ("Stop cupping", or "copying my hand" with the stop cut off,
+        # 2026-11-30). Stopping is safe, so anyone may.
+        if hm.active and re.search(r"\b(stop|enough|done)\b", t):
+            stop = True
+        if stop:
             hm.set_active(False)
             self._speak("Okay, I'll stop copying your hand.")
             return True
