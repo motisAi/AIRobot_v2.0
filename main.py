@@ -746,6 +746,14 @@ class AIRobot:
 
     KNOWN_NEARBY_S = 30.0   # an "Unknown" this soon after a known face is that person turned away
 
+    def _log_not_facing(self, face_data):
+        """Say (once a minute) why a face seen got no greeting."""
+        now = time.time()
+        if now - getattr(self, '_not_facing_logged', 0.0) > 60:
+            self._not_facing_logged = now
+            self.logger.info("%s seen but not facing her (lying down / turned away) — no greeting",
+                             face_data.get('name') or 'A face')
+
     def _handle_face_detected(self, event: RobotEvent):
         """Handle face detection event"""
         face_data = event.data
@@ -765,6 +773,14 @@ class AIRobot:
             if self._not_live(face_data):
                 return
             now = time.time()
+            # Around (any sighting) vs. facing her: lying on the sofa or turned away
+            # he is around - no "welcome back" when he turns to her, no Telegram for
+            # a shout he can hear - but gets no welcome, disarm or rights from it.
+            away = now - getattr(self, '_master_around', 0.0)
+            self._master_around = now
+            if face_data.get('facing') is False:
+                self._log_not_facing(face_data)
+                return
             gap = now - getattr(self, '_last_master_seen', 0.0)
             self._last_master_seen = now
             conv = getattr(self, 'conversation', None)
@@ -788,13 +804,13 @@ class AIRobot:
             # every frame and never mid-conversation. Threaded: it may do a (slow)
             # cloud emotion read before deciding what to say.
             since_welcome = now - getattr(self, '_last_welcome', 0.0)
-            if (gap > 90 and since_welcome > 240 and not busy
+            if (away > 90 and since_welcome > 240 and not busy
                     and not getattr(self.brain, 'sleeping', False)
                     and not getattr(self, '_greeting_inflight', False)):
                 self._greeting_inflight = True
                 self._last_welcome = now
                 nm = face_data.get('name') or 'Moti'
-                self.logger.info("on-sight welcome for %s (gap=%.0fs)", nm, gap)
+                self.logger.info("on-sight welcome for %s (away %.0fs)", nm, away)
                 threading.Thread(target=self._welcome_master,
                                  kwargs={'name': nm, 'was_armed': was_armed and returning},
                                  daemon=True).start()
@@ -829,6 +845,9 @@ class AIRobot:
             # visitor to greet and enrol.
             if face_data.get('liveness_active') and face_data.get('live') is False:
                 return
+            if face_data.get('facing') is False:
+                self._log_not_facing(face_data)
+                return          # lying down / turned away: not someone coming to meet her
             conv = getattr(self, 'conversation', None)
             if conv is not None and not conv.active:
                 now = time.time()

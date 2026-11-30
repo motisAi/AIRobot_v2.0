@@ -1090,9 +1090,9 @@ class ConversationManager:
 
     def _tell_master(self, who: str, said: str):
         """Really tell the master on Telegram when he isn't around to hear the shout
-        (no live master face for 30 s), at most once an hour per person."""
+        (no live master face, any pose, for 30 s), at most once an hour per person."""
         now = time.time()
-        if now - getattr(self.robot, '_last_master_seen', 0.0) < 30.0:
+        if now - getattr(self.robot, '_master_around', 0.0) < 30.0:
             return
         told = self.__dict__.setdefault('_told', {})
         if now - told.get(who, 0.0) < self.TELL_TELEGRAM_EVERY_S:

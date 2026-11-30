@@ -131,6 +131,33 @@ def estimate_distance_m(face_w_px: float, frame_w_px: int, hfov_deg: float = 102
         return 0.0
 
 
+# Facing her = an upright head looking her way. Only such a face is greeted, offered
+# a handshake, asked its name or given identity (2026-11-30: Moti lying on the sofa
+# ~2 m away, face sideways, got "Welcome back" and a stranger's handshake).
+FACING_MAX_ROLL = 30.0    # deg the eye line may lean (lying down ~90)
+FACING_MAX_YAW = 0.35    # nose off the eyes' midpoint, in eye distances (0 = straight on)
+
+
+def face_pose(landmarks) -> Optional[Tuple[float, float]]:
+    """(tilt deg, turn) of a face from SCRFD's 5 points (eye, eye, nose, mouth,
+    mouth; image-left eye first), or None without them. Tilt = the eye line's
+    angle (0 upright, ~90 lying down); turn = how far the nose sits off the
+    eyes' midpoint along that line, in eye distances (0 = looking straight at her)."""
+    if landmarks is None:
+        return None
+    try:
+        p = np.asarray(landmarks, np.float32).reshape(5, 2)
+    except Exception:
+        return None
+    d = p[1] - p[0]
+    eye = float(np.hypot(d[0], d[1]))
+    if eye < 1e-3:
+        return None
+    tilt = float(np.degrees(np.arctan2(d[1], d[0])))
+    turn = float(np.dot(p[2] - (p[0] + p[1]) / 2.0, d / eye)) / eye
+    return tilt, turn
+
+
 class FaceRecognitionModule:
     """
     Face recognition system using DeepFace and face_recognition.
@@ -450,6 +477,9 @@ class FaceRecognitionModule:
                 # (photo), None = undecided / monitor off. Consumers gate on it.
                 live = self.liveness.is_live(face_area) if self.liveness is not None else None
                 live = self._remember_live(person_id, live)
+                pose = face_pose(face_data.get('landmarks'))
+                facing = None if pose is None else (abs(pose[0]) <= FACING_MAX_ROLL
+                                                     and abs(pose[1]) <= FACING_MAX_YAW)
 
                 # Create result
                 result = {
@@ -462,6 +492,7 @@ class FaceRecognitionModule:
                     'distance_m': estimate_distance_m(
                         face_area[2], frame.shape[1], self.camera_hfov_deg),
                     'live': live,
+                    'facing': facing,
                     'timestamp': time.time()
                 }
                 
@@ -483,7 +514,9 @@ class FaceRecognitionModule:
                         self.logger.info(
                             f"Face detected: {result['name']} (id={person_id}, "
                             f"sim={similarity:.2f}, w={face_area[2]}px, ~{result['distance_m']:.1f} m, "
-                            f"live={'yes' if live else ('NO' if live is False else '?')})")
+                            f"live={'yes' if live else ('NO' if live is False else '?')}"
+                            + ("" if pose is None else ", facing=%s (tilt %.0f, turn %.2f)"
+                               % ('yes' if facing else 'NO', pose[0], pose[1])) + ")")
                         self.brain.emit_event(RobotEvent(
                             type='face_detected',
                             source='face_recognition',
@@ -496,6 +529,7 @@ class FaceRecognitionModule:
                                 'frame_size': (frame.shape[1], frame.shape[0]),
                                 'distance_m': result['distance_m'],
                                 'live': live,
+                                'facing': facing,
                                 'liveness_active': bool(self.liveness is not None and self.liveness.running),
                             },
                             priority=4

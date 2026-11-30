@@ -1076,6 +1076,11 @@ class RobotBrain:
         if face_id and face_id != 'unknown':
             self.last_face_time = now
 
+        # A face lying down or turned away (Moti on the sofa, 2026-11-30) neither
+        # grants identity nor clears it: three sideways "Unknown"s of him wiped it.
+        if data.get('facing') is False:
+            return
+
         if face_id in last_greet and (now - last_greet[face_id]) < 30:
             return  # Already greeted recently
 
